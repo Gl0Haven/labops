@@ -1286,15 +1286,20 @@ def notify_user(conn, *, actor: str, text: str, request_id: str, now_ts: str | N
 
 
 def run(conn: sqlite3.Connection, sender=None, limit: int = 10, *, ntfy_sender=None,
-        ntfy_topic: str | None = None) -> dict:
+        ntfy_topic: str | None = None, inbox_only: bool = False) -> dict:
     runs = scan_runs(conn)
     queue = queue_tick(conn, now())
     scanned = scan(conn)
     desktop_reported = scan_desktop_replies(conn)
+    collected = {"scanned": scanned, "runs": runs, "queue": queue, "desktop_reported": desktop_reported}
+    if inbox_only:
+        with tx(conn):
+            stored = conn.execute("UPDATE notifications SET status='INBOX' WHERE status='PENDING'").rowcount
+        return collected | {"inbox_stored": stored, "attempted": 0}
     merged = merge_pending(conn)
     counts = send_pending(conn, make_sender(conn) if sender is None else sender, limit=limit,
                           ntfy_sender=ntfy_sender, ntfy_topic=ntfy_topic)
-    return {"scanned": scanned, "runs": runs, "queue": queue, "desktop_reported": desktop_reported, **merged, **counts}
+    return collected | merged | counts
 
 
 def test_send(sender=None) -> dict:
@@ -1315,7 +1320,7 @@ def test_send(sender=None) -> dict:
 
 
 def list_notifications(conn: sqlite3.Connection, status: str | None = None) -> list[dict]:
-    allowed = {"PENDING", "ACCEPTED", "FAILED", "UNKNOWN"}
+    allowed = {"PENDING", "INBOX", "ACCEPTED", "FAILED", "UNKNOWN"}
     if status is not None and status not in allowed:
         raise ValidationError("invalid_notify_status", detail={"status": status})
     if status:

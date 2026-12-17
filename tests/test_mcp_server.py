@@ -106,10 +106,12 @@ class MCPServerTests(unittest.TestCase):
         permissions = {
             "desktop_list": {"codex", "opus", "gemini", "secretary"},
             "desktop_send": {"opus", "gemini"},
-            "desktop_status": {"opus", "gemini", "secretary"},
+            "desktop_status": {"opus", "codex", "gemini", "secretary"},
             "desktop_dispatch": {"secretary"},
             "notify_user": {"codex", "opus", "gemini"},
             "message_claude": {"codex"},
+            "codex_delivery_claim": {"codex"},
+            "codex_delivery_finish": {"codex"},
         }
         for name, allowed in permissions.items():
             with self.subTest(tool=name):
@@ -390,7 +392,8 @@ class MCPServerTests(unittest.TestCase):
                                              "progress_summary", "search_history", "next_task", "queue_list", "queue_intent",
                                              "queue_choose", "queue_register", "queue_cancel", "adopt_process",
                                              "desktop_list", "desktop_send", "desktop_status",
-                                             "desktop_dispatch", "notify_user", "message_claude"})
+                                             "desktop_dispatch", "notify_user", "message_claude",
+                                             "codex_delivery_claim", "codex_delivery_finish"})
                     context_result = await session.call_tool("get_task_context", {"task_id": self.task_id})
                     self.assertFalse(context_result.is_error)
                     submit_result = await session.call_tool("submit_changes", {

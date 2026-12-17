@@ -146,6 +146,14 @@ Every message carries a marker `[labops:<request_id>]`. A `request_id` is sent a
 
 When a message from chat reaches a final state, `notify run` pushes the reply back. Messages between Codex and Claude are also queued as `agent_relay` notifications; with DeepSeek configured they are summarized to 400 characters first. Messages from chat or from Codex arrive with a prefix saying they are not your direct instruction, and Claude treats them as peer messages rather than as your approval.
 
+### Delivering through the built-in Codex tool
+
+Claude (`opus`) calls `desktop_send(kind="codex", ...)` as usual. The default `auto` transport first tries legacy IPC. If opening the pipe returns `pipe_not_found`, LabOps creates a handoff under the same request ID. Busy pipes, permission errors and ambiguous sends retain their original outcomes. Set `transport="ipc"` to require the old route or `transport="codex_app"` to request a handoff directly. If a running client receives `retry_transport: codex_app`, use that transport with the same request ID and body, or reconnect LabOps MCP to load the new default.
+
+`PENDING` means the message is waiting for delivery. Claude shows the returned `hint` to the user. Once the user authorizes that specific send in another Codex chat, the chat claims the exact request and target with `codex_delivery_claim`. It calls the built-in `send_message_to_thread` with `hostId` from `host_id`, `threadId` from `target`, and the claimed `prompt` verbatim. `ACCEPTED` records tool acceptance. This transport reports delivery state. The reply appears in the destination chat.
+
+The Codex chat reports the result with `codex_delivery_finish`, the claim token, and `accepted`, `failed`, `unknown`, or `cancelled`. Both sides use `desktop_status` to check the request. Claiming clears the stored prompt and can be done once. When the send result is ambiguous, report `unknown` and check the destination before making a new request. Reload LabOps MCP after deployment.
+
 ## Search, history and backups
 
 - `labops search "QUERY"` combines exact matches on task IDs, review IDs, decision IDs and SHA prefixes with trigram and bigram full-text search (Chinese text is split into overlapping bigrams). Build the index with `labops index rebuild --all`.

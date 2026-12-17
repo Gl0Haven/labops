@@ -3,6 +3,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from mcp.server import MCPServer
@@ -18,7 +19,7 @@ _ACTOR_TOOLS = {
     "codex": {"get_task_context", "get_handoff", "get_worktree", "start_work", "snapshot", "sync_main",
               "submit_changes", "submit_review", "propose_integration", "query_history", "search_history", "next_task",
               "queue_list", "queue_register", "queue_cancel", "adopt_process", "notify_user",
-              "desktop_list", "message_claude"},
+              "desktop_list", "message_claude", "desktop_status", "codex_delivery_claim", "codex_delivery_finish"},
     "opus": {"get_task_context", "get_handoff", "get_worktree", "start_work", "snapshot", "sync_main",
              "submit_changes", "submit_review", "propose_integration", "query_history", "progress_summary", "search_history", "next_task",
              "queue_list", "queue_register", "queue_cancel", "adopt_process",
@@ -201,8 +202,11 @@ def desktop_list(kind: str, limit: int = 20) -> dict:
 
 
 @server.tool()
-def desktop_send(kind: str, target: str, prompt: str, request_id: str, repo_id: str | None = None) -> dict:
-    return _invoke("desktop_send", kind=kind, target=target, prompt=prompt, request_id=request_id, repo_id=repo_id)
+def desktop_send(kind: str, target: str, prompt: str, request_id: str, repo_id: str | None = None,
+                 transport: str = "auto") -> dict:
+    """Send once with a stable request_id. A busy Codex thread or unavailable IPC can yield PENDING. Keep the same ID and check status."""
+    return _invoke("desktop_send", kind=kind, target=target, prompt=prompt, request_id=request_id,
+                   repo_id=repo_id, transport=transport)
 
 
 @server.tool()
@@ -225,13 +229,32 @@ def message_claude(target: str, prompt: str, request_id: str) -> dict:
     return _invoke("message_claude", target=target, prompt=prompt, request_id=request_id)
 
 
+@server.tool()
+def codex_delivery_claim(request_id: str, target: str) -> dict:
+    """After human authorization, claim when the target is idle. Call send_message_to_thread once using host_id, target and prompt. Record an unclear acknowledgement as unknown."""
+    return _invoke("codex_delivery_claim", request_id=request_id, target=target)
+
+
+@server.tool()
+def codex_delivery_finish(request_id: str, claim_token: str, outcome: str) -> dict:
+    """Record the outcome of the Codex app tool call. Use unknown when the outcome is ambiguous."""
+    return _invoke("codex_delivery_finish", request_id=request_id, claim_token=claim_token, outcome=outcome)
+
+
 def main() -> int:
     try:
-        _actor()
+        actor = _actor()
     except ToolError:
         logger.error("MCP startup rejected: invalid actor")
         return 2
-    server.run(transport="stdio")
+    stop = threading.Event()
+    if actor == "opus":
+        from .codex_delivery import watch_idle
+        threading.Thread(target=watch_idle, args=(stop,), name="labops-codex-idle", daemon=True).start()
+    try:
+        server.run(transport="stdio")
+    finally:
+        stop.set()
     return 0
 
 

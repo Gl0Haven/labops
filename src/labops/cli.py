@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import desktop, gitio
+from . import desktop, gitio, mobile
 from . import spool as spool_module
 from .backup import list_backups, run_backup, verify_restore
 from .approvals import approve_frozen, approve_self_review, require_human
@@ -112,6 +112,7 @@ def _status(conn, task_id: str | None) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     parser = JsonArgumentParser(prog="labops")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=JsonArgumentParser)
+    mobile.build_parser(sub.add_parser("mobile", help="Pair a phone or serve the read-only mobile inbox"))
     p = sub.add_parser("init"); p.add_argument("--test-instance", action="store_true")
     p = sub.add_parser("repo"); s = p.add_subparsers(dest="repo_command", required=True, parser_class=JsonArgumentParser)
     q = s.add_parser("add"); q.add_argument("--repo-id", required=True); q.add_argument("--path", required=True)
@@ -215,7 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("next"); p.add_argument("--actor", choices=("codex", "opus", "gemini"), required=True)
     p = sub.add_parser("notify"); s = p.add_subparsers(dest="notify_command", required=True, parser_class=JsonArgumentParser)
     q = s.add_parser("run"); q.add_argument("--limit", type=int, default=10)
-    q = s.add_parser("list"); q.add_argument("--status", choices=("PENDING", "ACCEPTED", "FAILED", "UNKNOWN"))
+    q.add_argument("--inbox-only", action="store_true", help="Collect pending notifications in the local mobile inbox")
+    q = s.add_parser("list"); q.add_argument("--status", choices=("PENDING", "INBOX", "ACCEPTED", "FAILED", "UNKNOWN"))
     q = s.add_parser("config"); q.add_argument("--urgent-kinds"); q.add_argument("--digest-minutes", type=int)
     q.add_argument("--llm-rewrite", choices=("on", "off")); q.add_argument("--sender")
     q = s.add_parser("mute"); q.add_argument("kind")
@@ -223,6 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_parser("test-send")
     p = sub.add_parser("desktop")
     s = p.add_subparsers(dest="desktop_command", required=True, parser_class=JsonArgumentParser)
+    s.add_parser("flush-idle",help="deliver previously authorized native sends to idle Codex chats")
     q = s.add_parser("list")
     q.add_argument("--kind", required=True)
     q.add_argument("--limit", type=int, default=20)
@@ -231,6 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--target", required=True)
     q.add_argument("--request-id", required=True)
     q.add_argument("--repo-id")
+    q.add_argument("--transport", choices=("auto", "ipc", "codex_app"), default="auto")
     group = q.add_mutually_exclusive_group(required=True)
     group.add_argument("--prompt")
     group.add_argument("--prompt-file")
@@ -240,6 +244,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args, *, notify_sender=None) -> dict:
+    if args.command == "mobile":
+        try:
+            return mobile.dispatch(args)
+        except mobile.MobileError as exc:
+            raise ValidationError(exc.code) from exc
     if args.command == "init":
         initialize(test_instance=args.test_instance)
         conn = _db()
@@ -248,12 +257,16 @@ def dispatch(args, *, notify_sender=None) -> dict:
     conn = _db()
     try:
         if args.command == "desktop":
+            if args.desktop_command == "flush-idle":
+                from .codex_delivery import process_idle
+                return {"deliveries":process_idle(conn)}
             if args.desktop_command == "list":
                 return desktop.desktop_list(conn, kind=args.kind, limit=args.limit)
             if args.desktop_command == "send":
                 prompt = args.prompt if args.prompt is not None else _text_file(args.prompt_file)
                 return desktop.desktop_send(conn, kind=args.kind, target=args.target, prompt=prompt,
-                                            request_id=args.request_id, repo_id=args.repo_id, actor="opus")
+                                            request_id=args.request_id, repo_id=args.repo_id, actor="opus",
+                                            transport=args.transport)
             return desktop.desktop_status(conn, request_id=args.request_id)
         if args.command == "repo" and args.repo_command == "add":
             if args.trusted_for_exec:
@@ -456,7 +469,7 @@ def dispatch(args, *, notify_sender=None) -> dict:
         if args.command == "next":
             return next_task(conn, args.actor)
         if args.command == "notify" and args.notify_command == "run":
-            return notify_run(conn, sender=notify_sender, limit=args.limit)
+            return notify_run(conn, sender=notify_sender, limit=args.limit, inbox_only=args.inbox_only)
         if args.command == "notify" and args.notify_command == "list":
             return {"notifications": list_notifications(conn, args.status)}
         if args.command == "notify" and args.notify_command == "config":

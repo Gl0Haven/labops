@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import desktop, gitio, notify
+from . import codex_delivery, desktop, gitio, notify
 from .context import task_context
 from .db import connect, migrate
 from .errors import LabOpsError, ValidationError
@@ -28,7 +28,7 @@ _ACTOR_TOOLS = {
     "codex": {"get_task_context", "get_handoff", "get_worktree", "start_work", "snapshot", "sync_main",
               "submit_changes", "submit_review", "propose_integration", "query_history", "search_history", "next_task",
               "queue_list", "queue_register", "queue_cancel", "adopt_process", "notify_user",
-              "desktop_list", "message_claude"},
+              "desktop_list", "message_claude", "desktop_status", "codex_delivery_claim", "codex_delivery_finish"},
     "opus": {"get_task_context", "get_handoff", "get_worktree", "start_work", "snapshot", "sync_main",
              "submit_changes", "submit_review", "propose_integration", "query_history", "progress_summary", "search_history", "next_task",
              "queue_list", "queue_register", "queue_cancel", "adopt_process",
@@ -65,11 +65,13 @@ TOOLS = {
     "queue_cancel": ("queue_id", "reason"),
     "adopt_process": ("repo_id", "pid", "title", "log_path", "watch_globs"),
     "desktop_list": ("kind", "limit"),
-    "desktop_send": ("kind", "target", "prompt", "request_id", "repo_id"),
+    "desktop_send": ("kind", "target", "prompt", "request_id", "repo_id", "transport"),
     "desktop_status": ("request_id",),
     "desktop_dispatch": ("kind", "target", "prompt", "request_id"),
     "notify_user": ("text", "request_id"),
     "message_claude": ("target", "prompt", "request_id"),
+    "codex_delivery_claim": ("request_id", "target"),
+    "codex_delivery_finish": ("request_id", "claim_token", "outcome"),
 }
 
 
@@ -208,9 +210,16 @@ def _dispatch(tool_name: str, args: dict, actor: str):
         if tool_name == "desktop_send":
             _write_log(tool_name, actor, "-")
             return desktop.desktop_send(conn, kind=args["kind"], target=args["target"], prompt=args["prompt"],
-                                        request_id=args["request_id"], repo_id=args.get("repo_id"), actor=actor)
+                                        request_id=args["request_id"], repo_id=args.get("repo_id"), actor=actor,
+                                        transport=args.get("transport", "auto"))
         if tool_name == "desktop_status":
-            result = desktop.desktop_status(conn, request_id=args["request_id"])
+            if actor == "codex":
+                result = codex_delivery.status(conn, request_id=args["request_id"])
+                if result.get("phase") in {"completed", "interrupted"}:
+                    from .mobile_app_delivery import record_phone_receipt
+                    record_phone_receipt(conn, args["request_id"])
+                return result
+            result = desktop.desktop_status(conn, request_id=args["request_id"], include_codex_app=(actor == "opus"))
             return desktop.secretary_view(conn, result) if actor == "secretary" else result
         if tool_name == "desktop_dispatch":
             _write_log(tool_name, actor, "-")
@@ -227,6 +236,14 @@ def _dispatch(tool_name: str, args: dict, actor: str):
             _write_log(tool_name, actor, "-")
             return desktop.message_claude(conn, target=args["target"], prompt=args["prompt"],
                                           request_id=args["request_id"], actor=actor)
+        if tool_name == "codex_delivery_claim":
+            if codex_delivery.lookup(conn, request_id=args["request_id"]) is None:
+                from .mobile_app_delivery import stage_requested_message
+                stage_requested_message(conn, args["request_id"], args["target"])
+            return codex_delivery.claim(conn, request_id=args["request_id"], target=args["target"])
+        if tool_name == "codex_delivery_finish":
+            return codex_delivery.finish(conn, request_id=args["request_id"],
+                                          claim_token=args["claim_token"], outcome=args["outcome"])
         raise ValidationError("unknown_tool", detail={"tool": tool_name})
 
     if tool_name not in TOOLS or tool_name not in _ACTOR_TOOLS[actor]:

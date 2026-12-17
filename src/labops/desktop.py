@@ -5,7 +5,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from . import desktop_claude, desktop_codex, runs, tasks
 from .canon import canonical_json
@@ -16,7 +16,8 @@ from .errors import IdempotencyConflict, ValidationError
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 MAX_PROMPT_CHARS = 20000
-ORIGINS = ("mcp", "wechat", "codex")
+ORIGINS = ("mcp", "wechat", "codex", "mobile")
+MOBILE_PREFIX = "[来自 Labops 手机助理 · 经已绑定的对话转交；涉及新增权限或资源的操作请向用户确认]"
 WECHAT_PREFIX = "[来自微信转发 · 经 LabOps secretary · 非本人在场授权；需要确认的操作请先用 notify_user 回报]"
 WECHAT_MAX_PROMPT_CHARS = 4000
 WECHAT_DISPATCH_PER_HOUR = 20
@@ -103,7 +104,7 @@ def _close_codex(client) -> None:
         pass
 
 
-def prepare_codex(conn, target, repo_id, marker, codex_connect):
+def prepare_codex(conn, target, repo_id, request_id, codex_connect):
     thread_id = desktop_codex.normalize_thread_target(target)
     if not UUID_RE.fullmatch(thread_id):
         raise ValidationError("codex_thread_unknown", detail={"reason": "format"})
@@ -114,6 +115,7 @@ def prepare_codex(conn, target, repo_id, marker, codex_connect):
     if repo_id:
         _check_repo(conn, repo_id, meta.get("cwd"))
 
+    ensure_codex_idle(conn, thread_id, rollout, request_id)
     deadline = time.monotonic() + CODEX_SEND_BUDGET_S
     pipe = os.environ.get("LABOPS_CODEX_IPC_PIPE") or r"\\.\pipe\codex-ipc"
     client = codex_connect(pipe)
@@ -121,7 +123,9 @@ def prepare_codex(conn, target, repo_id, marker, codex_connect):
         try:
             init = client.request("initialize", {"clientType": "labops"}, version=1,
                                   timeout=_codex_timeout(deadline))
-        except (desktop_codex.IpcError, desktop_codex.IpcTimeout):
+        except (desktop_codex.IpcError, desktop_codex.IpcTimeout) as exc:
+            if str(exc) == "no-handler-for-request":
+                raise ValidationError("codex_native_unsupported") from None
             raise ValidationError("codex_initialize_failed") from None
         client_id = init.get("clientId") if isinstance(init, dict) else None
         if not isinstance(client_id, str) or not client_id:
@@ -131,21 +135,68 @@ def prepare_codex(conn, target, repo_id, marker, codex_connect):
             owner_result = client.request("thread-owner-discovery", {"hostId": "local", "conversationId": thread_id},
                                           version=1, timeout=_codex_timeout(deadline))
         except (desktop_codex.IpcError, desktop_codex.IpcTimeout) as exc:
+            if str(exc) == "no-handler-for-request":
+                raise ValidationError("codex_native_unsupported") from None
             raise ValidationError("codex_thread_not_open", detail={"reason": str(exc)[:200]}) from None
         # Live Codex 26.1111.2228: the owner is on the response envelope, result is
         # {"supportsUntrustedAppInput": true}.
         owner = client.last_response.get("handledByClientId")
         if not isinstance(owner, str) or not owner:
-            raise ValidationError("codex_thread_not_open")
+            raise ValidationError("codex_thread_not_open", detail={"reason": "no_owner"})
+        if not isinstance(owner_result, dict) or owner_result.get("supportsUntrustedAppInput") is not True:
+            raise ValidationError("codex_native_unsupported")
+        message_id = str(uuid5(NAMESPACE_URL, f"urn:labops:codex:{thread_id}:{request_id}"))
         detail = {"thread_id": thread_id, "owner_client_id": owner, "turn_id": None,
-                  "client_user_message_id": str(uuid4()), "rollout_path": str(rollout),
-                  "baseline_offset": rollout.stat().st_size, "marker": marker,
+                  "client_user_message_id": message_id, "rollout_path": str(rollout),
+                  "baseline_offset": rollout.stat().st_size, "marker": f"[labops:{request_id}]",
                   "cli_version": meta.get("cli_version"), "cwd": meta.get("cwd")}
     except BaseException:
         _close_codex(client)
         raise
     client._send_deadline = deadline
     return client, detail
+
+
+def codex_needs_app(exc: ValidationError) -> bool:
+    return (str(exc) == "codex_native_unsupported" or
+            (str(exc) == "codex_thread_not_open" and exc.detail.get("reason") == "no_owner") or
+            (str(exc) == "codex_ipc_unavailable" and exc.detail.get("reason") == "pipe_not_found"))
+
+
+def ensure_codex_idle(conn, thread_id: str, path: Path, request_id: str) -> None:
+    from .codex_delivery import first_native_waiter, has_unfinished_claim
+
+    try:
+        availability = desktop_codex.turn_availability(path)
+    except FileNotFoundError:
+        availability = "unverified"  # Rediscover the active segment on the next poll.
+    if availability != "idle":
+        raise ValidationError("codex_thread_busy" if availability == "busy" else "codex_turn_state_unverified",
+                              detail={"sent":False, "next_action":"wait_for_idle", "reuse_request_id":True})
+    first = first_native_waiter(conn, thread_id)
+    if first is not None and first != request_id:
+        # A new arrival must not overtake a busy-time request between idle polls.
+        raise ValidationError("codex_send_in_progress",
+                              detail={"sent": False, "next_action": "wait_for_idle", "reuse_request_id": True})
+    # A successful IPC reply can precede the first rollout event. Serialize that
+    # short interval as well, including claims made through the alternate sender.
+    cutoff = (datetime.fromisoformat(now()) - timedelta(seconds=2 * CODEX_SEND_BUDGET_S)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    claim_blocking = has_unfinished_claim(conn, thread_id, cutoff)
+    previous = conn.execute("SELECT state,detail_json FROM desktop_requests WHERE kind='codex' "
+                            "AND target=? AND state IN ('SENDING','SENT','UNKNOWN') AND updated_at>=? "
+                            "ORDER BY rowid DESC LIMIT 1", (thread_id, cutoff)).fetchone()
+    if not claim_blocking and previous is None:
+        return
+    if not claim_blocking and previous["state"] != "SENDING":
+        details = json.loads(previous["detail_json"])
+        if (details.get("rollout_path") == str(path)
+                and desktop_codex.scan_rollout(path, details["baseline_offset"], details.get("turn_id"),
+                                               marker=details.get("marker"),
+                                               client_message_id=details.get("client_user_message_id"))["phase"]
+                in ("completed", "interrupted")):
+            return
+    raise ValidationError("codex_send_in_progress",
+                          detail={"sent":False, "next_action":"wait_for_idle", "reuse_request_id":True})
 
 
 def send_codex(client, detail, prompt) -> dict:
@@ -172,9 +223,13 @@ def send_codex(client, detail, prompt) -> dict:
     except desktop_codex.IpcError as exc:
         # Live 2026-11-19: "thread-follower-start-turn-timeout" came back while the turn had in fact
         # started, so a timeout-style error means the outcome is unknown, not "not delivered" (DESK-3).
-        if str(exc).endswith("-timeout"):
-            raise SendOutcomeUnknown("codex_start_turn_failed") from None
-        raise SendFailedBeforeWrite("codex_start_turn_failed") from None
+        if str(exc) == "no-handler-for-request":
+            raise SendFailedBeforeWrite("codex_native_unsupported") from None
+        if str(exc) == "rejected":
+            raise SendFailedBeforeWrite("codex_start_turn_failed") from None
+        # New desktop versions may return an unfamiliar error after accepting
+        # the message. Only an explicit rejection establishes non-acceptance.
+        raise SendOutcomeUnknown("codex_start_turn_failed") from None
     return {"turn_id": desktop_codex.extract_turn_id(result)}
 
 
@@ -199,9 +254,21 @@ def _replay(row, kind, target, prompt_sha, origin) -> dict:
 
 def desktop_send(conn, *, kind: str, target: str, prompt: str, request_id: str,
                  actor: str, repo_id: str | None = None, origin: str = "mcp", process_info=None,
-                 claude_open=None, codex_connect=None) -> dict:
+                 claude_open=None, codex_connect=None, transport: str = "auto", _resume_idle: bool = False) -> dict:
+    from . import codex_delivery
+
+    can_handoff = kind == "codex" and origin == "mcp" and actor == "opus"
+    auto_handoff = transport == "auto" and can_handoff
+    if transport == "codex_app":
+        if not can_handoff:
+            raise ValidationError("desktop_transport_not_allowed")
+        return codex_delivery.enqueue(conn, target=target, prompt=prompt, request_id=request_id, repo_id=repo_id)
+    if transport not in ("ipc", "auto"):
+        raise ValidationError("invalid_desktop_transport")
     if origin not in ORIGINS:
         raise ValidationError("invalid_origin")
+    if origin == "mobile" and (actor != "secretary" or kind != "codex"):
+        raise ValidationError("desktop_transport_not_allowed")
     if kind not in ("claude", "codex"):
         raise ValidationError("invalid_kind")
     if not REQUEST_ID_RE.fullmatch(request_id):
@@ -211,26 +278,65 @@ def desktop_send(conn, *, kind: str, target: str, prompt: str, request_id: str,
     if len(prompt) > MAX_PROMPT_CHARS:
         raise ValidationError("prompt_too_long", detail={"chars": len(prompt), "max": MAX_PROMPT_CHARS})
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    old = _request_row(conn, request_id)
-    if old is not None:
-        return _replay(old, kind, target, prompt_sha, origin)
+
+    def existing_request():
+        old = _request_row(conn, request_id)
+        if old is not None:
+            if auto_handoff and old["repo_id"] != repo_id:
+                raise IdempotencyConflict("idempotency_conflict", detail={"request_id": request_id})
+            return _replay(old, kind, target, prompt_sha, origin)
+        waiting = codex_delivery.replay_if_present(conn, request_id=request_id, target=target,
+                                                  digest=prompt_sha, repo_id=repo_id, allowed=auto_handoff)
+        if _resume_idle and auto_handoff and waiting and waiting.get("next_action") == "wait_for_idle":
+            return None
+        return waiting
+
+    replay = existing_request()
+    if replay is not None:
+        return replay
 
     marker = f"[labops:{request_id}]"
-    prefix = {"wechat": WECHAT_PREFIX, "codex": CODEX_PREFIX}.get(origin)
+    prefix = {"wechat": WECHAT_PREFIX, "codex": CODEX_PREFIX, "mobile": MOBILE_PREFIX}.get(origin)
     wire_prompt = prefix + "\n" + prompt if prefix else prompt
     client = None
     if kind == "claude":
         path, token, detail = prepare_claude(conn, target, repo_id, marker, process_info or runs._process_info)
         canonical_target = detail["session_id"]
     else:
-        client, detail = prepare_codex(conn, target, repo_id, marker, codex_connect or desktop_codex.connect)
+        try:
+            client, detail = prepare_codex(conn, target, repo_id, request_id, codex_connect or desktop_codex.connect)
+        except ValidationError as exc:
+            if _resume_idle:
+                raise
+            if auto_handoff and str(exc) in {"codex_thread_busy","codex_turn_state_unverified","codex_send_in_progress"}:
+                return codex_delivery.enqueue(conn, target=target, prompt=prompt, request_id=request_id,
+                                              repo_id=repo_id, auto_route=True, wait_for_idle=True) | {"deferred_reason":str(exc)}
+            if not can_handoff or not codex_needs_app(exc):
+                raise
+            if not auto_handoff:
+                # An older MCP shell may explicitly inject its former "ipc" default.
+                exc.detail["retry_transport"] = "codex_app"
+                raise
+            return codex_delivery.enqueue(conn, target=target, prompt=prompt, request_id=request_id,
+                                          repo_id=repo_id, auto_route=True)
         canonical_target = detail["thread_id"]
 
     try:
         with tx(conn):
-            old = _request_row(conn, request_id)
-            if old is not None:
-                return _replay(old, kind, target, prompt_sha, origin)
+            replay = existing_request()
+            if replay is not None:
+                return replay
+            if kind == "codex":
+                ensure_codex_idle(conn, canonical_target, Path(detail["rollout_path"]), request_id)
+                if _resume_idle:
+                    # Transfer the one pending send to the IPC ledger in this transaction.
+                    # A competing native worker finds SENDING; an app-side claim sees no PENDING row.
+                    removed = conn.execute("DELETE FROM codex_deliveries WHERE request_id=? AND state='PENDING' "
+                                           "AND EXISTS(SELECT 1 FROM events WHERE entity_type='codex_idle_delivery' "
+                                           "AND entity_id=? AND actor='opus' AND to_state='PENDING')",
+                                           (request_id,request_id)).rowcount
+                    if removed != 1:
+                        raise ValidationError("codex_delivery_not_pending")
             timestamp = now()
             conn.execute(
                 "INSERT INTO desktop_requests(request_id,kind,target,actor,repo_id,prompt_sha256,prompt_chars,"
@@ -245,6 +351,9 @@ def desktop_send(conn, *, kind: str, target: str, prompt: str, request_id: str,
             else:
                 extra = send_codex(client, detail, wire_prompt)
         except SendFailedBeforeWrite as exc:
+            if auto_handoff and exc.code == "codex_native_unsupported":
+                with tx(conn):
+                    return codex_delivery.transfer_unhandled(conn, _request_row(conn, request_id), prompt)
             error_detail = {"request_id": request_id}
             state = "FAILED"
             if isinstance(exc, SendOutcomeUnknown):
@@ -261,6 +370,12 @@ def desktop_send(conn, *, kind: str, target: str, prompt: str, request_id: str,
             row = _request_row(conn, request_id)
             _enqueue_relay(conn, row, prompt)
         return _row_view(row) | {"replayed": False}
+    except ValidationError as exc:
+        if auto_handoff and not _resume_idle and str(exc) in {"codex_thread_busy", "codex_turn_state_unverified",
+                                                               "codex_send_in_progress"}:
+            return codex_delivery.enqueue(conn,target=target,prompt=prompt,request_id=request_id,
+                                          repo_id=repo_id,auto_route=True,wait_for_idle=True) | {"deferred_reason":str(exc)}
+        raise
     finally:
         if client is not None:
             _close_codex(client)
@@ -305,7 +420,7 @@ def message_claude(conn, *, target: str, prompt: str, request_id: str, actor: st
 
 
 def _enqueue_relay(conn, row, prompt: str) -> None:
-    if row["origin"] == "wechat":
+    if row["origin"] in ("wechat", "mobile"):
         return
     direction = {"opus": "Claude → Codex" if row["kind"] == "codex" else "Claude → Claude",
                  "gemini": "Gemini → Codex" if row["kind"] == "codex" else "Gemini → Claude",
@@ -404,18 +519,74 @@ def _claude_status(detail, updated_at, process_info) -> dict:
 
 def _codex_status(detail, updated_at) -> dict:
     path = Path(detail["rollout_path"])
-    if not path.is_file():
-        return {"phase": "session_gone", "reply": None, "hint": None}
-    scan = desktop_codex.scan_rollout(path, detail["baseline_offset"], detail["turn_id"])
-    hint = "turn_not_started" if scan["phase"] == "not_seen" and _age_seconds(updated_at) > 120 else None
+    marker = detail.get("marker")
+    client_message_id = detail.get("client_user_message_id")
+    app_claim = detail.get("app_claim")
+
+    segment_changed = False
+    try:
+        scan = desktop_codex.scan_rollout(path, detail["baseline_offset"], detail["turn_id"],
+                                          marker=marker, client_message_id=client_message_id, include_evidence=True,
+                                          app_claim=app_claim)
+    except FileNotFoundError:
+        active = desktop_codex.find_rollout(_codex_home(), detail["thread_id"])
+        if active is None:
+            return {"phase": "session_gone", "reply": None, "hint": None}
+        # The original byte offset and possibly stale turn acknowledgement refer
+        # to the old segment. Only this request's input can identify it here.
+        try:
+            scan = desktop_codex.scan_rollout(active, 0, None, marker=marker,
+                                              client_message_id=client_message_id, app_claim=app_claim)
+        except FileNotFoundError:
+            return {"phase": "not_seen", "reply": None, "hint": "rollout_segment_changed"}
+        segment_changed = True
+    if not segment_changed and scan["phase"] not in {"completed", "interrupted"}:
+        # Rotation can leave the old segment readable. Rediscover the active
+        # same-thread segment even in that case, but carry only evidence already
+        # established in the old segment. A running turn may complete after the
+        # boundary; an observed/unknown turn may not be promoted by a bare ACK.
+        active = desktop_codex.find_rollout(_codex_home(), detail["thread_id"])
+        if active is not None and active != path:
+            segment_changed = True
+            prior_turn = scan["turn_id_observed"] if scan.get("exact_input") else None
+            try:
+                segment_scan = desktop_codex.scan_rollout(
+                    active, 0, prior_turn, marker=marker,
+                    client_message_id=client_message_id, app_claim=app_claim,
+                    initial_phase=scan["phase"] if prior_turn else None,
+                )
+            except FileNotFoundError:
+                pass  # The next poll will rediscover the active segment.
+            else:
+                if segment_scan["phase"] != "not_seen" or not scan.get("exact_input"):
+                    scan = segment_scan
+    scan.pop("exact_input", None)
+    hint = None
+    if segment_changed and scan["phase"] == "not_seen":
+        hint = "rollout_segment_changed"
+    elif scan["phase"] == "observed":
+        hint = "input_observed_without_new_turn"
+    elif scan["phase"] == "not_seen" and _age_seconds(updated_at) > 120:
+        hint = "turn_not_started"
     return scan | {"hint": hint}
 
 
-def desktop_status(conn, *, request_id: str, process_info=None) -> dict:
+def desktop_status(conn, *, request_id: str, process_info=None, include_codex_app: bool = True) -> dict:
     row = _request_row(conn, request_id)
     if row is None:
+        if include_codex_app:
+            from . import codex_delivery
+
+            delivery = codex_delivery.lookup(conn, request_id=request_id)
+            if delivery is not None:
+                return delivery
         raise ValidationError("request_not_found")
     view = _row_view(row)
+    if row["kind"] == "codex" and (row["state"] == "UNKNOWN" or
+            row["state"] == "SENDING" and _age_seconds(row["updated_at"]) > 2 * CODEX_SEND_BUDGET_S):
+        observation = _codex_status(view["detail"],row["updated_at"])
+        evidence = "input_observed" if observation["phase"] in ("observed","running","completed","interrupted") else "send_outcome_unconfirmed"
+        return view | observation | {"hint":evidence, "retry_safe":False}
     if row["state"] in ("SENDING", "FAILED"):
         return view | {"phase": None}
     if row["kind"] == "claude":

@@ -1,10 +1,12 @@
 from . import reconcile as reconcile_module
+from . import codex_delivery
 from .spool import drain
 from .verify import verify_round
 
 
 def run_once(conn) -> dict:
     spool_result = drain(conn)
+    delivered = codex_delivery.process_idle(conn)
     repo_rows = conn.execute("SELECT repo_id FROM repos ORDER BY repo_id").fetchall()
     reconciled = []
     for row in repo_rows:
@@ -22,4 +24,5 @@ def run_once(conn) -> dict:
         except Exception as exc:
             verified.append({"round_id": row["round_id"],
                              "error": {"type": type(exc).__name__, "message": str(exc)}})
-    return {"spool": spool_result, "reconciled": reconciled, "verified": verified}
+    return {"spool": spool_result, "reconciled": reconciled, "verified": verified,
+            "codex_idle_deliveries": delivered}

@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Labops 手机客户端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Labops 概览"
+    },
+    {
+      "name": "internet_permission_reason",
+      "value": "用于连接受控 LabOps 服务"
+    }
+  ]
+}

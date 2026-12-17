@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ import os
 import queue
 import struct
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -150,9 +152,16 @@ class FakeCodexStream:
                                             "method": "unknown-method"}))
             # Shape observed on live Codex 26.1111.2228: owner on the envelope, not in result.
             response["result"] = {"supportsUntrustedAppInput": True}
+            if self.mode == "unsupported_input":
+                response["result"] = {"supportsUntrustedAppInput": False}
+            if self.mode == "no_handler":
+                response.update(resultType="error", error="no-handler-for-request")
             if self.mode != "no_owner":
                 response["handledByClientId"] = "owner-fixture"
         elif method == "thread-follower-start-turn":
+            if self.mode == "disconnect_after_receipt":
+                self.to_client.put(None)
+                return len(frame)
             if self.mode == "timeout":
                 return len(frame)
             if self.mode == "discovery_first":
@@ -162,6 +171,10 @@ class FakeCodexStream:
                                                              "version": 0}, "timeoutMs": 5000}))
             if self.mode == "failure":
                 response.update(resultType="error", error="rejected")
+            elif self.mode == "start_no_handler":
+                response.update(resultType="error", error="no-handler-for-request")
+            elif self.mode == "indeterminate":
+                response.update(resultType="error", error="desktop-handler-exited")
             elif self.mode == "turn_timeout":
                 response.update(resultType="error", error="thread-follower-start-turn-timeout")
             else:
@@ -399,13 +412,15 @@ class DesktopTests(unittest.TestCase):
         fixture = self.fixture
         for mode, expected_error, state in (("failure", "codex_start_turn_failed", "FAILED"),
                                             ("timeout", "codex_start_turn_failed", "UNKNOWN"),
+                                            ("disconnect_after_receipt","codex_start_turn_failed","UNKNOWN"),
+                                            ("indeterminate", "codex_start_turn_failed", "UNKNOWN"),
                                             ("no_owner", "codex_thread_not_open", None)):
             with self.subTest(mode=mode):
                 fake = FakeCodexStream(mode=mode)
                 client = FastIpcClient(fake)
                 request_id = f"request-{mode}"
                 with self.assertRaisesRegex(ValidationError, expected_error):
-                    fixture.send("codex", request_id=request_id, codex_connect=lambda _: client)
+                    fixture.send("codex", request_id=request_id, transport="ipc", codex_connect=lambda _: client)
                 self.assertTrue(fake.closed)
                 if state is None:
                     with self.assertRaisesRegex(ValidationError, "request_not_found"):
@@ -414,6 +429,22 @@ class DesktopTests(unittest.TestCase):
                     self.assertEqual(fixture.status(request_id)["state"], state)
                     replayed = fixture.send("codex", request_id=request_id, codex_connect=self.fail)
                     self.assertTrue(replayed["replayed"])
+                    if state == "UNKNOWN":
+                        append_jsonl(fixture.rollout, rollout_event("task_started", request_id),
+                                     {"type":"event_msg","payload":{"type":"user_message",
+                                      "message":f"[labops:{request_id}]\n{PROMPT}"}},
+                                     rollout_event("task_complete", request_id))
+
+    def test_target_without_a_native_owner_preserves_one_official_handoff(self):
+        f = self.fixture
+        stream = FakeCodexStream(mode="no_owner")
+        handoff = f.send("codex", codex_connect=lambda _: FastIpcClient(stream))
+        self.assertEqual((handoff["state"], handoff["next_action"], handoff["target"]),
+                         ("PENDING", "await_user_authorization_in_codex", THREAD_ID))
+        self.assertTrue(f.send("codex", codex_connect=self.fail)["replayed"])
+        self.assertEqual(f.conn.execute("SELECT count(*) FROM desktop_requests").fetchone()[0], 0)
+        self.assertFalse(any(json.loads(frame[4:]).get("method") == "thread-follower-start-turn"
+                             for frame in stream.take_frames()))
 
     def test_codex_ipc_rejects_oversized_frame(self):
         fake = FakeCodexStream()
@@ -422,17 +453,331 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaisesRegex(codex.IpcError, "frame_too_large"):
             codex.IpcClient(fake).request("initialize", {}, timeout=0.2)
 
-    def test_scan_rollout_falls_back_to_first_new_turn_and_handles_abort(self):
+    def test_missing_ack_requires_exact_user_marker_and_handles_abort(self):
         path = self.fixture.rollout
         append_jsonl(path, rollout_event("task_started", "old"))
         offset = path.stat().st_size
         append_jsonl(path, rollout_event("task_started", "new"), rollout_event("task_complete", "other"))
-        self.assertEqual(codex.scan_rollout(path, offset, None),
+        self.assertEqual(codex.scan_rollout(path, offset, None)["phase"], "not_seen")
+        marker = "[labops:request-123]"
+        append_jsonl(path, {"type":"response_item","payload":{"role":"assistant","content":[{"text":marker}]}},
+                     {"type":"response_item","payload":{"role":"user","content":[{"text":"quote " + marker}]}})
+        self.assertEqual(codex.scan_rollout(path, offset, None, marker=marker)["phase"], "not_seen")
+        append_jsonl(path, {"type":"response_item","payload":{"role":"user","content":[{"text":marker + "\nhello"}]}})
+        self.assertEqual(codex.scan_rollout(path, offset, None, marker=marker),
                          {"phase": "running", "reply": None, "turn_id_observed": "new"})
         append_jsonl(path, rollout_event("turn_aborted", "new"))
         self.assertEqual(codex.scan_rollout(path, offset, "new"),
                          {"phase": "interrupted", "reply": None, "turn_id_observed": "new"})
         self.assertEqual(codex.extract_turn_id({"turn": {"id": "alternate"}}), "alternate")
+
+    def test_old_turn_ack_does_not_attach_the_wrong_reply(self):
+        path = self.fixture.rollout
+        append_jsonl(path, rollout_event("task_started", "existing"))
+        offset = path.stat().st_size
+        marker = "[labops:external-message]"
+        append_jsonl(path, rollout_event("task_complete", "existing", last_agent_message="previous reply"))
+        first = codex.scan_rollout(path, offset, "existing", marker=marker)
+        self.assertEqual((first["phase"], first["reply"]), ("not_seen", None))
+        append_jsonl(path, rollout_event("task_started", "actual"), {"type":"event_msg", "payload":{
+                     "type":"user_message", "message":marker + "\nnext question"}},
+                     rollout_event("task_complete", "actual", last_agent_message="actual reply"))
+        actual = codex.scan_rollout(path, offset, "existing", marker=marker)
+        self.assertEqual(actual, {"phase":"completed", "reply":"actual reply", "turn_id_observed":"actual"})
+
+    def test_concurrent_user_turn_invalidates_its_ack_for_external_request(self):
+        path = self.fixture.rollout
+        offset = path.stat().st_size
+        marker = "[labops:foreign-race]"
+        append_jsonl(path, rollout_event("task_started", "racing-user"),
+                     {"type": "event_msg", "payload": {"type": "user_message", "message": "human question"}},
+                     rollout_event("task_complete", "racing-user", last_agent_message="unrelated answer"))
+        result = codex.scan_rollout(path, offset, "racing-user", marker=marker)
+        self.assertEqual((result["phase"], result["reply"]), ("not_seen", None))
+
+    def test_busy_preflight_recognises_both_turn_id_spellings_and_incomplete_lifecycle(self):
+        f = self.fixture
+        append_jsonl(f.rollout, {"type": "event_msg", "payload": {"type": "task_started", "turnId": "manual"}})
+        self.assertEqual(codex.turn_availability(f.rollout), "busy")
+        self.assertEqual(f.send("codex", codex_connect=self.fail)["state"], "PENDING")
+        append_jsonl(f.rollout, rollout_event("task_complete", "manual"),
+                     {"type": "event_msg", "payload": {"type": "task_started"}},
+                     rollout_event("task_complete", "older"))
+        self.assertEqual(codex.turn_availability(f.rollout), "unverified")
+        append_jsonl(f.rollout, rollout_event("task_started", "next"), rollout_event("task_complete", "next"))
+        self.assertEqual(codex.turn_availability(f.rollout), "idle")
+
+    def test_identified_input_in_old_turn_is_observed_without_exposing_old_reply(self):
+        path = self.fixture.rollout
+        append_jsonl(path, rollout_event("task_started", "prior"))
+        offset = path.stat().st_size
+        append_jsonl(path, {"type": "event_msg", "payload": {"type": "item_completed", "turn_id": "prior",
+                     "item": {"type": "UserMessage", "client_id": "message-A"}}},
+                     rollout_event("task_complete", "prior", last_agent_message="previous reply"))
+        result = codex.scan_rollout(path, offset, "prior", client_message_id="message-A")
+        self.assertEqual((result["phase"], result["reply"]), ("observed", None))
+        miss = codex.scan_rollout(path, offset, None, client_message_id="different")
+        self.assertEqual(miss["phase"], "not_seen")
+
+    def test_structured_foreign_receipt_blocks_same_turn_but_allows_later_exact_turn(self):
+        path = self.fixture.rollout
+        offset = path.stat().st_size
+        append_jsonl(
+            path,
+            rollout_event("task_started", "human-turn"),
+            {"type": "event_msg", "payload": {
+                "type": "item_completed", "turnId": "human-turn",
+                "item": {"type": "UserMessage", "client_id": "human-client"},
+            }},
+            rollout_event("task_complete", "human-turn", last_agent_message="human reply"),
+        )
+        observed = codex.scan_rollout(path, offset, "human-turn", client_message_id="ours")
+        self.assertEqual((observed["phase"], observed["reply"], observed["turn_id_observed"]),
+                         ("not_seen", None, None))
+        append_jsonl(path, rollout_event("item_completed", "human-turn",
+                                         item={"type": "UserMessage", "client_id": "ours"}))
+        observed = codex.scan_rollout(path, offset, "human-turn", client_message_id="ours")
+        self.assertEqual((observed["phase"], observed["reply"]), ("observed", None))
+
+        append_jsonl(
+            path,
+            rollout_event("task_started", "our-turn"),
+            {"type": "event_msg", "payload": {
+                "type": "item_completed", "turn_id": "our-turn",
+                "item": {"type": "UserMessage", "client_id": "ours"},
+            }},
+            rollout_event("task_complete", "our-turn", last_agent_message="our reply"),
+        )
+        completed = codex.scan_rollout(path, offset, "human-turn", client_message_id="ours")
+        self.assertEqual((completed["phase"], completed["reply"], completed["turn_id_observed"]),
+                         ("completed", "our reply", "our-turn"))
+
+    def test_codex_status_follows_same_turn_completion_into_new_segment(self):
+        fixture = self.fixture
+        old = fixture.rollout
+        baseline = old.stat().st_size
+        marker = "[labops:cross-segment]"
+        append_jsonl(old, rollout_event("task_started", "cross-turn"),
+                     {"type": "event_msg", "payload": {
+                         "type": "user_message", "turn_id": "cross-turn",
+                         "message": marker + "\nquestion"}})
+
+        segment = old.with_name(old.stem + "_dddddddd-0000-7000-8000-000000000001.jsonl")
+        append_jsonl(segment, {"type": "session_meta", "payload": {
+            "id": THREAD_ID, "cwd": str(fixture.root), "cli_version": "fake"}},
+                     rollout_event("task_complete", "cross-turn", last_agent_message="new segment reply"))
+        stamp = old.stat().st_mtime + 30
+        os.utime(segment, (stamp, stamp))
+        detail = {"thread_id": THREAD_ID, "rollout_path": str(old),
+                  "baseline_offset": baseline, "turn_id": None,
+                  "marker": marker, "client_user_message_id": "cross-client"}
+        result = service._codex_status(detail, "2026-12-01T00:00:00Z")
+        self.assertEqual((result["phase"], result["reply"], result["turn_id_observed"]),
+                         ("completed", "new segment reply", "cross-turn"))
+        # Even when the old segment has a plausible native turn acknowledgement,
+        # a completion across a rotation must be attached to the exact input.
+        offset = old.stat().st_size
+        append_jsonl(old, rollout_event("task_started", "ack-only"))
+        append_jsonl(segment, rollout_event("task_complete", "ack-only", last_agent_message="human reply"))
+        os.utime(segment, (stamp, stamp))
+        wrong = service._codex_status({**detail, "turn_id": "ack-only", "baseline_offset": offset,
+                                       "marker": "[labops:other]", "client_user_message_id": "other-client"},
+                                      "2026-12-01T00:00:00Z")
+        self.assertEqual((wrong["phase"], wrong["reply"]), ("not_seen", None))
+
+    def test_marker_only_handoff_is_not_observed_from_a_human_native_receipt(self):
+        path = self.fixture.rollout
+        offset = path.stat().st_size
+        append_jsonl(path, rollout_event("task_started", "person"),
+                     rollout_event("item_completed", "person", item={"type": "UserMessage", "client_id": "manual"}),
+                     rollout_event("task_complete", "person", last_agent_message="other reply"))
+        status = codex.scan_rollout(path, offset, None, marker="[labops:codex-delivery:future]")
+        self.assertEqual((status["phase"], status["reply"]), ("not_seen", None))
+
+    def test_structured_input_receipt_after_a_large_tool_result_binds_correct_turn(self):
+        path = self.fixture.rollout
+        offset = path.stat().st_size
+        append_jsonl(path, {"type": "response_item", "payload": {"role": "tool", "output": "x" * 2300}},
+                     rollout_event("task_started", "fresh"),
+                     {"type": "event_msg", "payload": {"type": "item_completed", "turn_id": "fresh",
+                         "item": {"type": "UserMessage", "client_id": "message-B"}}},
+                     rollout_event("task_complete", "fresh", last_agent_message="correct reply"))
+        with patch.object(service, "STATUS_READ_MAX_BYTES", 650):
+            result = codex.scan_rollout(path, offset, "stale", client_message_id="message-B")
+        self.assertEqual((result["phase"], result["reply"], result["turn_id_observed"]),
+                         ("completed", "correct reply", "fresh"))
+
+    def test_wire_identity_is_stable_before_ledger_reservation(self):
+        fixture = self.fixture
+        connector = lambda _: FastIpcClient(FakeCodexStream())
+        ids = []
+        for request_id in ("request-retry", "request-retry", "request-other"):
+            client, detail = service.prepare_codex(fixture.conn, THREAD_ID, None, request_id, connector)
+            service._close_codex(client)
+            ids.append(detail["client_user_message_id"])
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[0], ids[2])
+
+    def test_long_external_turn_reads_only_its_own_completion_at_tail(self):
+        path = self.fixture.rollout
+        offset = path.stat().st_size
+        append_jsonl(path, rollout_event("task_started", "exact"),
+                     {"type":"response_item", "payload":{"role":"tool","output":"x" * 2500}},
+                     rollout_event("task_complete", "someone-else", last_agent_message="other"),
+                     rollout_event("task_complete", "exact", last_agent_message="own"))
+        with patch.object(service, "STATUS_READ_MAX_BYTES", 512):
+            scan = codex.scan_rollout(path, offset, "exact", marker="[labops:example]")
+        self.assertEqual((scan["phase"], scan["reply"]), ("completed", "own"))
+
+    def test_partial_turn_start_defers_send_until_record_commits(self):
+        f = self.fixture
+        append_jsonl(f.rollout, rollout_event("task_complete", "old"))
+        start = json.dumps(rollout_event("task_started", "next")).encode()
+        with f.rollout.open("ab") as writer:
+            writer.write(start[:13])
+        pending = f.send("codex", codex_connect=self.fail)
+        self.assertEqual((pending["state"], pending["deferred_reason"]), ("PENDING", "codex_turn_state_unverified"))
+        with f.rollout.open("ab") as writer:
+            writer.write(start[13:] + b"\n")
+        self.assertEqual(codex.turn_availability(f.rollout), "busy")
+
+    def test_rotated_rollout_requires_the_same_external_input(self):
+        f = self.fixture
+        sent = f.send("codex", codex_connect=lambda _: FastIpcClient(FakeCodexStream()))
+        marker = sent["detail"]["marker"]
+        segment = f.rollout.with_name(f.rollout.stem + "_dddddddd-0000-7000-8000-000000000001.jsonl")
+        f.rollout.rename(segment)
+        append_jsonl(segment, rollout_event("task_started"), rollout_event("task_complete", last_agent_message="unrelated"))
+        self.assertEqual((f.status()["phase"], f.status()["reply"]), ("not_seen", None))
+        append_jsonl(segment, rollout_event("task_started", "ours"),
+                     {"type": "event_msg", "payload": {"type": "user_message", "message": marker + "\nhello"}},
+                     rollout_event("task_complete", "ours", last_agent_message="correct"))
+        self.assertEqual((f.status()["phase"], f.status()["reply"]), ("completed", "correct"))
+
+    def test_busy_thread_holds_external_message_until_idle_without_writing_twice(self):
+        from labops import codex_delivery
+        f = self.fixture
+        append_jsonl(f.rollout,rollout_event("task_started","original-turn"))
+        waiting = f.send("codex",codex_connect=self.fail)
+        self.assertEqual((waiting["state"], waiting["deferred_reason"]),("PENDING","codex_thread_busy"))
+        self.assertTrue(f.send("codex",codex_connect=self.fail)["replayed"])
+        with self.assertRaisesRegex(ValidationError,"codex_thread_busy"):
+            codex_delivery.claim(f.conn,request_id="request-123",target=THREAD_ID)
+        with self.assertRaisesRegex(ValidationError,"codex_thread_busy"):
+            f.send("codex",request_id="explicit-123",transport="ipc",codex_connect=self.fail)
+        self.assertEqual(f.conn.execute("SELECT count(*) FROM desktop_requests").fetchone()[0],0)
+        self.assertEqual(f.conn.execute("SELECT count(*) FROM codex_deliveries").fetchone()[0],1)
+        append_jsonl(f.rollout,rollout_event("task_complete","unrelated"))
+        self.assertEqual(codex.turn_availability(f.rollout),"busy")
+        append_jsonl(f.rollout,rollout_event("task_complete","original-turn"))
+        claim = codex_delivery.claim(f.conn,request_id="request-123",target=THREAD_ID)
+        self.assertEqual(claim["state"],"CLAIMED")
+        with self.assertRaisesRegex(ValidationError,"not_pending"):
+            codex_delivery.claim(f.conn,request_id="request-123",target=THREAD_ID)
+
+    def test_worker_resumes_only_busy_native_route_once_and_keeps_same_request(self):
+        from labops import codex_delivery
+        f = self.fixture
+        append_jsonl(f.rollout,rollout_event("task_started","active-turn"))
+        f.send("codex",codex_connect=self.fail)
+        codex_delivery.enqueue(f.conn,target=THREAD_ID,prompt="manual",request_id="manual-app-request")
+        self.assertEqual(codex_delivery.process_idle(f.conn,codex_connect=self.fail)[0]["state"],"codex_thread_busy")
+        append_jsonl(f.rollout,rollout_event("task_complete","active-turn"))
+        stream = FakeCodexStream()
+        done = codex_delivery.process_idle(f.conn,codex_connect=lambda _: FastIpcClient(stream))
+        self.assertEqual(done,[{"request_id":"request-123","state":"SENT"}])
+        self.assertEqual(codex_delivery.process_idle(f.conn,codex_connect=self.fail),[])
+        self.assertTrue(f.send("codex",codex_connect=self.fail)["replayed"])
+        self.assertEqual(codex_delivery.status(f.conn,request_id="manual-app-request")["state"],"PENDING")
+        frames = [json.loads(frame[4:]) for frame in stream.take_frames()]
+        self.assertEqual(sum(frame.get("method") == "thread-follower-start-turn" for frame in frames),1)
+
+    def test_second_message_waits_between_ack_and_rollout(self):
+        from labops import codex_delivery
+        f = self.fixture
+        first = FakeCodexStream()
+        f.send("codex", codex_connect=lambda _: FastIpcClient(first))
+        second = f.send("codex", request_id="second-request", codex_connect=self.fail)
+        self.assertEqual((second["state"], second["deferred_reason"]), ("PENDING", "codex_send_in_progress"))
+        with self.assertRaisesRegex(ValidationError, "codex_send_in_progress"):
+            codex_delivery.claim(f.conn, request_id="second-request", target=THREAD_ID)
+        append_jsonl(f.rollout, rollout_event("task_started", "other"), rollout_event("task_complete", "other"))
+        self.assertEqual(codex_delivery.process_idle(f.conn, codex_connect=self.fail)[0]["state"], "codex_send_in_progress")
+        append_jsonl(f.rollout, rollout_event("task_started"), rollout_event("task_complete"))
+        following = FakeCodexStream()
+        done = codex_delivery.process_idle(f.conn, codex_connect=lambda _: FastIpcClient(following))
+        self.assertEqual(done, [{"request_id":"second-request","state":"SENT"}])
+        self.assertEqual(codex_delivery.process_idle(f.conn, codex_connect=self.fail), [])
+        for stream in (first, following):
+            self.assertEqual(sum(json.loads(frame[4:]).get("method") == "thread-follower-start-turn"
+                                 for frame in stream.take_frames()), 1)
+
+    def test_new_arrival_after_idle_transition_cannot_overtake_waiter(self):
+        from labops import codex_delivery
+
+        f = self.fixture
+        append_jsonl(f.rollout, rollout_event("task_started", "existing"))
+        first = f.send("codex", request_id="first-pending", codex_connect=self.fail)
+        append_jsonl(f.rollout, rollout_event("task_complete", "existing"))
+        late = f.send("codex", request_id="second-arrival", codex_connect=self.fail)
+        self.assertEqual((first["state"], late["state"]), ("PENDING", "PENDING"))
+        with self.assertRaisesRegex(ValidationError, "codex_send_in_progress"):
+            codex_delivery.claim(f.conn, request_id="second-arrival", target=THREAD_ID)
+        stream = FakeCodexStream()
+        reserved = codex_delivery.process_idle(f.conn, codex_connect=lambda _: FastIpcClient(stream))
+        self.assertEqual(reserved, [{"request_id": "first-pending", "state": "SENT"}])
+        self.assertEqual(f.status("second-arrival")["state"], "PENDING")
+        starts = [json.loads(frame[4:]) for frame in stream.take_frames()
+                  if json.loads(frame[4:]).get("method") == "thread-follower-start-turn"]
+        self.assertEqual(len(starts), 1)
+        self.assertTrue(starts[0]["params"]["turnStart"]["request"]["input"][0]["text"].startswith(
+            "[labops:first-pending]\n"))
+
+    def test_restarted_mcp_watcher_drains_oldest_request_for_idle_target(self):
+        from labops import codex_delivery
+        f = self.fixture
+        append_jsonl(f.rollout, rollout_event("task_started", "original"))
+        for rid in ("z-request-first", "a-request-next"):
+            self.assertEqual(f.send("codex", request_id=rid, codex_connect=self.fail)["state"], "PENDING")
+        append_jsonl(f.rollout, rollout_event("task_complete", "original"))
+        stop = threading.Event()
+        with patch.object(stop, "wait", side_effect=lambda timeout: stop.set()):
+            fake = FakeCodexStream()
+            codex_delivery.watch_idle(stop, codex_connect=lambda _: FastIpcClient(fake))
+        self.assertEqual(f.status("z-request-first")["state"], "SENT")
+        self.assertEqual(f.status("a-request-next")["state"], "PENDING")
+        frames = [json.loads(frame[4:]) for frame in fake.take_frames()]
+        self.assertEqual(sum(frame.get("method") == "thread-follower-start-turn" for frame in frames), 1)
+
+    def test_client_upgrade_keeps_one_handoff_if_native_discovery_disappears(self):
+        from labops import codex_delivery
+        f = self.fixture
+        append_jsonl(f.rollout, rollout_event("task_started", "original"))
+        f.send("codex", codex_connect=self.fail)
+        append_jsonl(f.rollout, rollout_event("task_complete", "original"))
+        stream = FakeCodexStream(mode="no_handler")
+        codex_delivery.process_idle(f.conn, codex_connect=lambda _: FastIpcClient(stream))
+        self.assertEqual(f.status()["next_action"], "await_user_authorization_in_codex")
+        self.assertEqual(codex_delivery.process_idle(f.conn, codex_connect=self.fail), [])
+        claim = codex_delivery.claim(f.conn, request_id="request-123", target=THREAD_ID)
+        self.assertTrue(claim["prompt"].endswith(PROMPT))
+        self.assertFalse(any(json.loads(frame[4:]).get("method") == "thread-follower-start-turn"
+                             for frame in stream.take_frames()))
+
+    def test_mobile_reply_is_only_available_to_the_mobile_channel(self):
+        from labops.notify import scan_desktop_replies
+        f = self.fixture
+        stream = FakeCodexStream()
+        args = dict(kind="codex", target=THREAD_ID, prompt="mobile fixture",
+                    request_id="mobile-request", origin="mobile", transport="ipc")
+        with self.assertRaisesRegex(ValidationError, "desktop_transport_not_allowed"):
+            service.desktop_send(f.conn, actor="opus", **args)
+        service.desktop_send(f.conn, actor="secretary", codex_connect=lambda _: FastIpcClient(stream), **args)
+        append_jsonl(f.rollout, rollout_event("task_started"),
+                     rollout_event("task_complete", last_agent_message="mobile reply"))
+        self.assertEqual(f.status("mobile-request")["reply"], "mobile reply")
+        self.assertEqual(scan_desktop_replies(f.conn), 0)
+        self.assertEqual(f.conn.execute("SELECT count(*) FROM notifications").fetchone()[0], 0)
 
     def test_validation_repo_scope_and_codex_list(self):
         fixture = self.fixture
@@ -460,6 +805,25 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(fixture.conn.execute("SELECT COUNT(*) FROM desktop_requests").fetchone()[0], 0)
         result = service.desktop_list(fixture.conn, kind="codex")
         self.assertEqual(result["threads"][0]["thread_id"], THREAD_ID)
+
+    def test_codex_connection_error_reports_os_reason_without_recording_send(self):
+        missing = FileNotFoundError(errno.ENOENT, "test detail")
+        busy = OSError(errno.EINVAL, "test detail")
+        busy.winerror = 231
+        denied = PermissionError(errno.EACCES, "test detail")
+        cases = (
+            (missing, {"reason": "pipe_not_found", "errno": errno.ENOENT, "retry_transport": "codex_app"}),
+            (busy, {"reason": "pipe_busy", "errno": errno.EINVAL, "winerror": 231}),
+            (denied, {"reason": "access_denied", "errno": errno.EACCES}),
+            (OSError(errno.EIO, "test detail"), {"reason": "open_failed", "errno": errno.EIO}),
+        )
+        for error, detail in cases:
+            with self.subTest(reason=detail["reason"]), patch("builtins.open", side_effect=error):
+                with self.assertRaisesRegex(ValidationError, "^codex_ipc_unavailable$") as raised:
+                    self.fixture.send("codex", transport="ipc", codex_connect=codex.connect)
+                self.assertEqual(raised.exception.detail, detail)
+        self.assertEqual(self.fixture.conn.execute("SELECT COUNT(*) FROM desktop_requests").fetchone()[0], 0)
+
 
     def test_cli_requires_one_prompt_and_reads_status(self):
         fixture = self.fixture

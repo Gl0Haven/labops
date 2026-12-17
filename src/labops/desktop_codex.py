@@ -1,3 +1,5 @@
+import errno
+import hashlib
 import json
 import queue
 import re
@@ -153,8 +155,21 @@ class _PolledPipe:
 def connect(pipe_path: str) -> IpcClient:
     try:
         stream = open(pipe_path, "r+b", buffering=0)
-    except OSError:
-        raise ValidationError("codex_ipc_unavailable") from None
+    except OSError as exc:
+        # FileIO may preserve only errno for a Windows pipe open failure.
+        winerror = getattr(exc, "winerror", None)
+        if winerror is not None:
+            reason = {2: "pipe_not_found", 3: "pipe_not_found", 5: "access_denied",
+                      231: "pipe_busy"}.get(winerror, "open_failed")
+        else:
+            reason = {errno.ENOENT: "pipe_not_found", errno.EACCES: "access_denied",
+                      errno.EPERM: "access_denied", errno.EBUSY: "pipe_busy"}.get(exc.errno, "open_failed")
+        detail = {"reason": reason}
+        if exc.errno is not None:
+            detail["errno"] = exc.errno
+        if winerror is not None:
+            detail["winerror"] = winerror
+        raise ValidationError("codex_ipc_unavailable", detail=detail) from None
     return IpcClient(_PolledPipe(stream))
 
 
@@ -166,9 +181,14 @@ def find_rollout(codex_home: Path, thread_id: str) -> Path | None:
     events, so pick the newest of those whose first line names this thread.
     """
     name_re = re.compile(rf"^rollout-.+-{re.escape(thread_id)}(?:_[0-9a-f-]{{36}})?\.jsonl$", re.I)
-    candidates = [path for path in (codex_home / "sessions").rglob(f"rollout-*-{thread_id}*.jsonl")
-                  if name_re.fullmatch(path.name)]
-    for path in sorted(candidates, key=lambda item: item.stat().st_mtime, reverse=True):
+    candidates = []
+    for path in (codex_home / "sessions").rglob(f"rollout-*-{thread_id}*.jsonl"):
+        if name_re.fullmatch(path.name):
+            try:
+                candidates.append((path.stat().st_mtime_ns, path))
+            except FileNotFoundError:
+                continue  # The desktop can rotate a segment during discovery.
+    for _, path in sorted(candidates, reverse=True):
         if str(read_session_meta(path).get("id") or "").lower() == thread_id.lower():
             return path
     return None
@@ -225,24 +245,185 @@ def extract_turn_id(result) -> str | None:
     return turn_id if isinstance(turn_id, str) and turn_id else None
 
 
-def scan_rollout(path: Path, baseline_offset: int, turn_id: str | None) -> dict:
-    phase = "not_seen"
+_START = {"task_started", "turn_started"}
+_DONE = {"task_complete", "turn_completed"}
+_ABORT = {"turn_interrupted", "turn_aborted"}
+
+
+def turn_availability(path: Path) -> str:
+    """Read lifecycle records, ignoring uncommitted tails, before a follower requests a new turn."""
+    size = path.stat().st_size
+    start = max(0, size - desktop.STATUS_READ_MAX_BYTES)
+    # The first line of a truncated window can start in the middle of a UTF-8 character.
+    active = None
+    known = False
+    unidentified = False
+    # Rollouts contain large tool outputs. Decode only candidate lifecycle records.
+    with path.open("rb") as source:
+        source.seek(start)
+        tail = source.read(desktop.STATUS_READ_MAX_BYTES)
+    needles = tuple(('"'+event+'"').encode() for event in _START | _DONE | _ABORT)
+    for line in tail.split(b"\n")[:-1]:
+        if b'"event_msg"' not in line or not any(item in line for item in needles):
+            continue
+        try:
+            rec = json.loads(line)
+        except (UnicodeDecodeError,ValueError):
+            continue
+        if not isinstance(rec,dict):
+            continue
+        data = rec.get("payload")
+        if rec.get("type") != "event_msg" or not isinstance(data,dict):
+            continue
+        event, tid = data.get("type"), _payload_turn_id(data)
+        if event in _START | _DONE | _ABORT and tid is None:
+            # An unidentified lifecycle event cannot certify an idle target.
+            # Wait for a new identified turn before resuming queued input.
+            active, known, unidentified = None, False, True
+            continue
+        if event in _START:
+            active, known, unidentified = tid, True, False
+        elif event in _DONE | _ABORT and not unidentified and (active is None or active == tid):
+            active, known = None, True
+    if active is not None:
+        return "busy"
+    if tail and not tail.endswith(b"\n"):
+        # The writer may be midway through publishing the next turn's start.
+        return "unverified"
+    if known:
+        return "idle"
+    if unidentified or start or re.search(r"_[a-f0-9-]{36}\.jsonl$",path.name,re.I):
+        return "unverified"
+    return "idle"
+
+
+def _user_marker(record, payload, marker, wire_digest=None):
+    if not marker:
+        return False
+    if record.get("type") == "event_msg" and payload.get("type") == "user_message":
+        texts = [payload.get("message")]
+    elif record.get("type") == "response_item" and payload.get("role") == "user":
+        texts = [part.get("text") for part in payload.get("content") or [] if isinstance(part,dict)]
+    else:
+        return False
+    return any(isinstance(text,str) and text.partition("\n")[0].rstrip("\r") == marker
+               and (not wire_digest or hashlib.sha256(text.encode("utf-8")).hexdigest() == wire_digest)
+               for text in texts)
+
+
+def _payload_turn_id(payload):
+    for key in ("turn_id", "turnId"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+_APP_ENVELOPE = re.compile(
+    r"<codex_delegation>\s*<source_thread_id>([0-9a-fA-F-]{36})</source_thread_id>"
+    r"\s*<input>(.*)</input>\s*</codex_delegation>", re.DOTALL,
+)
+
+
+def _app_input(record, payload, marker, app_claim):
+    if not app_claim or record.get("type") != "event_msg" or payload.get("type") != "item_completed":
+        return False
+    thread, digest, wire_digest = app_claim
+    item = payload.get("item")
+    if (payload.get("thread_id") != thread or not _payload_turn_id(payload) or not isinstance(item, dict)
+            or (item.get("type"), item.get("namespace"), item.get("name")) !=
+            ("FunctionCallOutput", "codex_app", "send_message_to_thread")):
+        return False
+    output = item.get("output")
+    if not isinstance(output, str) or len(output) > desktop.MAX_PROMPT_CHARS + 1024:
+        return False
+    match = _APP_ENVELOPE.fullmatch(output)
+    if not match or not desktop.UUID_RE.fullmatch(match[1]):
+        return False
+    if wire_digest:
+        return hashlib.sha256(match[2].encode("utf-8")).hexdigest() == wire_digest
+    lines = match[2].split("\n", 2)
+    return (len(lines) == 3 and lines[0] == marker and
+            hashlib.sha256(lines[2].encode("utf-8")).hexdigest() == digest)
+
+
+def _rollout_windows(path: Path, offset: int):
+    """Read the baseline and latest bounded window, fencing context across a gap."""
+    tail_offset = path.stat().st_size - desktop.STATUS_READ_MAX_BYTES
+    yield from desktop.read_complete_lines(path, offset)
+    if tail_offset > offset:
+        yield None
+        yield from desktop.read_complete_lines(path, tail_offset)
+
+
+def scan_rollout(path: Path, baseline_offset: int, turn_id: str | None, *, marker: str | None = None,
+                 client_message_id: str | None = None, initial_phase: str | None = None,
+                 include_evidence: bool = False, app_claim=None) -> dict:
+    phase = initial_phase if initial_phase in {"observed", "running"} else "not_seen"
     reply = None
-    for record in desktop.read_complete_lines(path, baseline_offset):
+    current = None
+    input_seen = phase != "not_seen"
+    started = set()
+    foreign_turns = set()
+    for record in _rollout_windows(path, baseline_offset):
+        if record is None:
+            current = None
+            continue
         payload = record.get("payload")
-        if record.get("type") != "event_msg" or not isinstance(payload, dict):
+        if not isinstance(payload, dict):
+            continue
+        item = payload.get("item")
+        observed = _payload_turn_id(payload)
+        native_id = (item.get("client_id") if record.get("type") == "event_msg"
+                     and payload.get("type") == "item_completed" and isinstance(item, dict)
+                     and item.get("type") == "UserMessage" else None)
+        receipt = bool(client_message_id and native_id == client_message_id)
+        if client_message_id and isinstance(native_id, str) and native_id and not receipt:
+            foreign_turn = observed or current
+            if foreign_turn is not None:
+                foreign_turns.add(foreign_turn)
+                if foreign_turn == turn_id and phase not in {"completed", "interrupted"}:
+                    # Another input can invalidate an ACK. Only an exact match
+                    # to our input may assign the user-visible observed state.
+                    turn_id = turn_id if input_seen else None
+                    phase, reply = ("observed" if input_seen else "not_seen"), None
+        elif (receipt or _user_marker(record, payload, marker, app_claim[2] if app_claim else None)
+              or _app_input(record, payload, marker, app_claim)):
+            input_seen = True
+            candidate = observed or current or turn_id
+            if candidate in foreign_turns:
+                turn_id, reply, phase = candidate, None, "observed"
+            elif candidate != turn_id or phase not in {"completed", "interrupted"}:
+                turn_id, reply = candidate, None
+                # A committed user input can belong to a turn that was already
+                # running at the baseline. Its completion is not a fresh reply.
+                phase = "running" if turn_id in started else "observed"
+        elif (marker and not input_seen and current and turn_id == current
+              and record.get("type") == "event_msg" and payload.get("type") == "user_message"
+              and isinstance(payload.get("message"), str)):
+            # A user may start typing between the idle check and the IPC ack.
+            # A different committed input invalidates that ack as evidence of our turn.
+            turn_id, phase, reply = None, "not_seen", None
+        if record.get("type") == "turn_context" and observed is not None:
+            current = observed
+        if record.get("type") != "event_msg":
             continue
         event = payload.get("type")
-        observed = payload.get("turn_id")
-        if turn_id is None and event == "task_started" and isinstance(observed, str):
-            turn_id = observed
+        if event in _START and isinstance(observed,str):
+            current = observed
+            started.add(observed)
+        elif event in _DONE | _ABORT and observed == current:
+            current = None
         if turn_id is None or observed != turn_id:
             continue
-        if event == "task_started" and phase == "not_seen":
+        if event in _START and phase in {"not_seen", "observed"} and observed not in foreign_turns:
             phase = "running"
-        elif event == "task_complete":
+        elif event in _DONE and (phase == "running" or (marker is None and client_message_id is None)):
             phase = "completed"
             reply = payload.get("last_agent_message")
-        elif event in ("turn_aborted", "turn_interrupted"):
+        elif event in _ABORT and (phase == "running" or (marker is None and client_message_id is None)):
             phase = "interrupted"
-    return {"phase": phase, "reply": reply, "turn_id_observed": turn_id}
+    result = {"phase": phase, "reply": reply, "turn_id_observed": turn_id}
+    if include_evidence:
+        result["exact_input"] = input_seen
+    return result

@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "2.0.0",
+  "description": "LabOps Companion entry module",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {}
+}

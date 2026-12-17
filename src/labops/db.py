@@ -8,7 +8,7 @@ from .config import home, now
 from .canon import canonical_json
 from .errors import ValidationError
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 18
 DEFAULT_HANDOFF_RULES = (
     "- LabOps 的状态变更和 git 操作只走 MCP（start_work / snapshot / submit_changes / submit_review）；读写文件、改代码、跑测试用你自己的工具。\n"
     "- 收尾由你通过 MCP 完成，不等任何人；提交后不再修改报告。\n"
@@ -441,6 +441,48 @@ def _upgrade_to_v16(conn: sqlite3.Connection) -> None:
     )
 
 
+def _upgrade_to_v17(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS codex_deliveries(
+      request_id TEXT PRIMARY KEY,
+      target TEXT NOT NULL,
+      repo_id TEXT,
+      prompt_sha256 TEXT NOT NULL,
+      prompt TEXT,
+      state TEXT NOT NULL CHECK(state IN ('PENDING','CLAIMED','ACCEPTED','FAILED','UNKNOWN','CANCELLED')),
+      claim_token TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL)""")
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES('schema_version','17') "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    )
+
+
+def _upgrade_to_v18(conn: sqlite3.Connection) -> None:
+    """Add the host scheduler priority without guessing legacy intent.
+
+    Rows written before v18 deliberately remain ``NULL``.  The scheduler
+    treats that value as priority zero, while keeping the NULL marker useful
+    to the mobile-side reconciliation code when it needs to distinguish an
+    unmigrated historical row from an explicit priority.
+    """
+    queue_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_queue'"
+    ).fetchone()
+    if queue_exists:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(gpu_queue)")}
+        if "priority" not in columns:
+            conn.execute("ALTER TABLE gpu_queue ADD COLUMN priority INTEGER")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_gpu_queue_status_priority_created "
+            "ON gpu_queue(status,priority,created_at,queue_id)"
+        )
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES('schema_version','18') "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    )
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     has_meta = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
     version = 0
@@ -457,7 +499,7 @@ def migrate(conn: sqlite3.Connection) -> None:
         raise ValidationError("schema_too_new", detail={"version": version, "supported": SCHEMA_VERSION})
     if version == SCHEMA_VERSION:
         return
-    if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+    if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
         raise ValidationError("unsupported_schema_migration", detail={"from": version, "to": SCHEMA_VERSION})
     with tx(conn):
         if version in (0, 1):
@@ -484,6 +526,8 @@ def migrate(conn: sqlite3.Connection) -> None:
         _upgrade_to_v14(conn)
         _upgrade_to_v15(conn)
         _upgrade_to_v16(conn)
+        _upgrade_to_v17(conn)
+        _upgrade_to_v18(conn)
 
 
 def initialize(path: Path | str | None = None) -> sqlite3.Connection:

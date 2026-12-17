@@ -142,9 +142,20 @@ LabOps 能把消息送进 Claude 或 Codex 桌面端里已经打开的会话，�
 
 对应的 CLI 是 `labops desktop list|send|status`。
 
-每条消息都带一个标记 `[labops:<request_id>]`。同一个 `request_id` 最多发一次；发送结果说不清时，请求记为 `UNKNOWN`，LabOps 去读 transcript 或 rollout 确认实际情况，不会重发。Codex 聊天必须在桌面端打开才能收消息。
+每条原生消息都带一个标记 `[labops:<request_id>]`。发送结果不明时，请求记为 `UNKNOWN`，LabOps 读取 transcript 或 rollout 核对同一条消息。原生 Codex 通道需要该线程有在线的桌面所有者，可以在桌面显示另一个聊天。已保存但没有在线所有者的线程走下面的内置工具交接。
 
 从聊天转发出去的消息到了终态，`notify run` 会把回复推回手机。Codex 和 Claude 之间的往来也会作为 `agent_relay` 通知入队；配置了 DeepSeek 时先概括到 400 字以内。来自聊天或 Codex 的消息都带前缀，说明这不是你本人的直接指令；Claude 把它们当作同伴消息处理，不当作你的批准。
+
+### 经 Codex 内置工具投递
+
+Claude（`opus`）照常调用 `desktop_send(kind="codex", ...)`。默认的 `auto` 先使用旧 IPC。如果打开管道时返回 `pipe_not_found`，LabOps 用同一个 `request_id` 创建交接请求。遇到管道忙、权限错误或发送结果未知时，会保留原结果。显式指定 `transport="ipc"` 可限定旧通道，`transport="codex_app"` 可直接创建交接。若原会话仍返回 `retry_transport: codex_app`，可用原请求 ID 和正文显式选择该通道，也可重连 LabOps MCP 以加载新默认值。
+
+返回 `PENDING` 时查看 `next_action`。
+
+- `wait_for_idle` 表示原聊天正在执行，或上一条的桌面回执先于会话记录到达。请求已保存。加载本版本的 Claude 端 LabOps MCP 会在原聊天空闲后按到达顺序投递。重启 MCP 后也会继续。电脑上的 `labops desktop flush-idle` 同样可处理这批已授权的消息。
+- `await_user_authorization_in_codex` 表示需要通过 Codex 内置工具交接。桌面端未声明支持外部输入，或明确返回没有处理程序时，也会保留同一笔请求。用户授权后，另一个 Codex 聊天用 `codex_delivery_claim` 领取，再以返回的 `host_id`、`target` 和原样 `prompt` 调用 `send_message_to_thread`。`ACCEPTED` 表示内置工具已受理。
+
+调用结束后，Codex 用 `codex_delivery_finish` 和领取返回的 `claim_token` 回填 `accepted`、`failed`、`unknown` 或 `cancelled`。两侧用 `desktop_status` 查询。领取时从队列表清除正文。同一笔请求只领取一次。原生投递按客户端消息 ID 核对已落盘的输入。若 `phase=observed`，说明已看到该输入，但尚未证实有独立执行轮次。此时继续查原请求，避免另建请求重复发送。升级后重新连接 Claude 侧 LabOps MCP 一次，即可载入自动处理空闲队列的进程。
 
 ## 检索、历史与备份
 

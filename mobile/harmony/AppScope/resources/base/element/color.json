@@ -1,0 +1,12 @@
+{
+  "color": [
+    {
+      "name": "app_primary",
+      "value": "#2563EB"
+    },
+    {
+      "name": "app_background",
+      "value": "#F7F8FA"
+    }
+  ]
+}

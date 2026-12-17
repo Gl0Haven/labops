@@ -1,0 +1,26 @@
+.hvigor/
+.idea/
+.ohpm/
+oh_modules/
+entry/oh_modules/
+build/
+.preview/
+.preview-final/
+entry/.preview/
+entry/.preview-final/
+local.properties
+*.hap
+*.app
+
+# HarmonyOS signing materials and generated signing configuration
+.sign/
+sign-config.json5
+*.p12
+*.p7b
+*.cer
+*.csr
+*.jks
+*.keystore
+*.pfx
+*.pem
+*.key

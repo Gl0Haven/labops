@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from labops.db import _upgrade_to_v15, connect, migrate, tx
+from labops.db import SCHEMA_VERSION, _upgrade_to_v15, connect, migrate, tx
 from labops.errors import ValidationError
 
 
@@ -13,7 +13,7 @@ class DatabaseTests(unittest.TestCase):
             conn = connect(Path(td) / "labops.db")
             migrate(conn)
             migrate(conn)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
@@ -71,7 +71,7 @@ class DatabaseTests(unittest.TestCase):
             second_run_table = conn.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='bg_runs'"
             ).fetchone()[0]
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             self.assertTrue({"rewritten_text", "rewrite_outcome"}.issubset(first_columns))
             self.assertEqual(first_columns, second_columns)
             self.assertEqual((first_run_table, second_run_table), (1, 1))
@@ -91,7 +91,7 @@ class DatabaseTests(unittest.TestCase):
 
             migrate(conn)
             migrate(conn)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             self.assertIn("run_watch_globs", {row[1] for row in conn.execute("PRAGMA table_info(repos)")})
             self.assertIn("orphaned", {row[1] for row in conn.execute("PRAGMA table_info(bg_runs)")})
             self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_queue'").fetchone())
@@ -114,7 +114,7 @@ class DatabaseTests(unittest.TestCase):
             migrate(conn)
             migrate(conn)
 
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             columns = {row[1] for row in conn.execute("PRAGMA table_info(bg_runs)")}
             self.assertTrue({"source", "process_started_at", "command_line", "title", "log_path", "watch_globs"}.issubset(columns))
             self.assertEqual(conn.execute("SELECT source FROM bg_runs WHERE run_key=?", ("b" * 64,)).fetchone()[0],
@@ -133,7 +133,7 @@ class DatabaseTests(unittest.TestCase):
             migrate(conn)
             migrate(conn)
 
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             columns = {row[1] for row in conn.execute("PRAGMA table_info(repos)")}
             self.assertIn("run_progress_rules", columns)
             row = conn.execute("SELECT run_watch_globs,run_progress_rules FROM repos WHERE repo_id='toy'").fetchone()
@@ -163,7 +163,7 @@ class DatabaseTests(unittest.TestCase):
             migrate(conn)
             migrate(conn)
 
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             queue_columns = {row[1] for row in conn.execute("PRAGMA table_info(gpu_queue)")}
             run_columns = {row[1] for row in conn.execute("PRAGMA table_info(bg_runs)")}
             self.assertTrue({"config_paths", "register_fingerprint", "launch_fingerprint"}.issubset(queue_columns))
@@ -234,7 +234,7 @@ class DatabaseTests(unittest.TestCase):
         conn.execute("INSERT INTO repos(repo_id,path,created_at) VALUES('toy','toy-path','t')")
         migrate(conn)
         migrate(conn)
-        self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+        self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
         self.assertEqual({row[1] for row in conn.execute("PRAGMA table_info(desktop_requests)")},
                          {"request_id", "kind", "target", "actor", "repo_id", "prompt_sha256",
                           "prompt_chars", "state", "error", "detail_json", "created_at", "updated_at",
@@ -255,7 +255,7 @@ class DatabaseTests(unittest.TestCase):
 
         migrate(conn)
         migrate(conn)
-        self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+        self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
         self.assertTrue({"origin", "reported_at", "reported_phase"}.issubset(
             {row[1] for row in conn.execute("PRAGMA table_info(desktop_requests)")}))
         self.assertEqual(tuple(conn.execute(
@@ -268,7 +268,7 @@ class DatabaseTests(unittest.TestCase):
     def test_rejects_schema_ahead(self):
         conn = sqlite3.connect(":memory:", isolation_level=None)
         conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute("INSERT INTO meta VALUES('schema_version','17')")
+        conn.execute("INSERT INTO meta VALUES('schema_version',?)", (str(SCHEMA_VERSION + 1),))
         with self.assertRaisesRegex(ValidationError, "schema_too_new"):
             migrate(conn)
         conn.close()

@@ -34,6 +34,8 @@ _GPUQ_TRANSITIONS = {
 _TERMINAL = {"LAUNCHED", "LAUNCH_FAILED", "CANCELLED"}
 _ACTORS = {"codex", "opus", "gemini", "secretary", "cli", "labops"}
 _RUN_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
+MIN_PRIORITY = -100
+MAX_PRIORITY = 100
 _ALLOWED_ENTRY_ROOTS: tuple[Path, ...] = ()
 _START_RUN_SCRIPT: Path | None = None
 
@@ -170,14 +172,31 @@ def _claim_launch(conn: sqlite3.Connection, queue_id: str, *, actor: str, detail
         raise
 
 
+def _validate_priority(value: int | None) -> int | None:
+    if value is not None and (type(value) is not int or not MIN_PRIORITY <= value <= MAX_PRIORITY):
+        raise ValidationError("invalid_priority")
+    return value
+
+
+def _has_priority_column(conn: sqlite3.Connection) -> bool:
+    return any(row[1] == "priority" for row in conn.execute("PRAGMA table_info(gpu_queue)"))
+
+
 def _insert_draft(conn: sqlite3.Connection, *, repo_id: str, title: str, note: str,
-                  created_by: str, timestamp: str) -> str:
+                  created_by: str, timestamp: str, priority: int | None = None) -> str:
     queue_id = _new_queue_id(timestamp)
-    conn.execute(
-        "INSERT INTO gpu_queue(queue_id,repo_id,title,note,created_by,status,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,'DRAFT',?,?)",
-        (queue_id, repo_id, title, note, created_by, timestamp, timestamp),
-    )
+    if priority is not None and _has_priority_column(conn):
+        conn.execute(
+            "INSERT INTO gpu_queue(queue_id,repo_id,title,note,created_by,status,priority,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,'DRAFT',?,?,?)",
+            (queue_id, repo_id, title, note, created_by, priority, timestamp, timestamp),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO gpu_queue(queue_id,repo_id,title,note,created_by,status,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,'DRAFT',?,?)",
+            (queue_id, repo_id, title, note, created_by, timestamp, timestamp),
+        )
     _write_event(conn, queue_id=queue_id, before=None, state="DRAFT", actor=created_by,
                  detail={"note": note}, timestamp=timestamp)
     return queue_id
@@ -245,7 +264,21 @@ def _validate_entrypoint(conn: sqlite3.Connection, repo_id: str, entrypoint: str
     repo_path = Path(repo["path"]).resolve()
     raw_candidate = _long_path(Path(os.path.abspath(str(candidate))))
     if not _path_is_within(raw_candidate, repo_path):
-        raise ValidationError("queue_entrypoint_outside_repo", detail={"entrypoint": entrypoint})
+        # GetLongPathNameW is not guaranteed to expand an existing 8.3 path
+        # on Windows (the temp tree on some hosts returns ERROR_ACCESS_DENIED).
+        # We already have the lexical path and check reparse points before
+        # following it; resolve() is therefore a safe compatibility fallback
+        # for short names, not a way to hide a symlink escape.
+        if _contains_reparse(raw_candidate, repo_path):
+            raise ValidationError("queue_entrypoint_reparse_point", detail={"entrypoint": entrypoint})
+        try:
+            resolved_candidate = raw_candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            resolved_candidate = raw_candidate
+        if _path_is_within(resolved_candidate, repo_path):
+            raw_candidate = resolved_candidate
+        else:
+            raise ValidationError("queue_entrypoint_outside_repo", detail={"entrypoint": entrypoint})
     if _contains_reparse(raw_candidate, repo_path):
         raise ValidationError("queue_entrypoint_reparse_point", detail={"entrypoint": entrypoint})
     try:
@@ -474,8 +507,12 @@ def _ensure_launch_fingerprint(conn: sqlite3.Connection, queue: sqlite3.Row | di
 def queue_register(conn: sqlite3.Connection, *, repo_id: str, title: str, entrypoint: str,
                    context: str, context_commit: str | None = None, draft_id: str | None = None,
                    run_prefix: str | None = None, created_by: str = "codex",
-                   config_paths: list[str] | None = None) -> dict:
-    if created_by not in {"codex", "opus", "gemini", "cli"}:
+                   config_paths: list[str] | None = None,
+                   priority: int | None = None,
+                   _allow_secretary: bool = False) -> dict:
+    priority = _validate_priority(priority)
+    if created_by not in {"codex", "opus", "gemini", "cli"} \
+            and not (created_by == "secretary" and _allow_secretary):
         raise ValidationError("queue_register_actor_not_allowed", detail={"created_by": created_by})
     if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
         raise ValidationError("invalid_queue_title")
@@ -504,18 +541,27 @@ def queue_register(conn: sqlite3.Connection, *, repo_id: str, title: str, entryp
                 raise ValidationError("queue_draft_required", detail={"queue_id": draft_id, "status": existing["status"]})
             if existing["repo_id"] != repo_id:
                 raise ValidationError("queue_repo_mismatch", detail={"queue_id": draft_id})
-            conn.execute(
-                "UPDATE gpu_queue SET title=?,entrypoint=?,entrypoint_sha256=?,working_dir=?,run_prefix=?,"
-                "context=?,context_commit=?,config_paths=?,register_fingerprint=?,updated_at=? WHERE queue_id=?",
-                (title.strip(), resolved_entrypoint, entrypoint_sha, working_dir, prefix, context.strip(),
-                 context_commit, config_json, register_json, timestamp, draft_id),
-            )
+            if priority is not None and _has_priority_column(conn):
+                conn.execute(
+                    "UPDATE gpu_queue SET title=?,entrypoint=?,entrypoint_sha256=?,working_dir=?,run_prefix=?,"
+                    "context=?,context_commit=?,config_paths=?,register_fingerprint=?,priority=?,updated_at=? "
+                    "WHERE queue_id=?",
+                    (title.strip(), resolved_entrypoint, entrypoint_sha, working_dir, prefix, context.strip(),
+                     context_commit, config_json, register_json, priority, timestamp, draft_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE gpu_queue SET title=?,entrypoint=?,entrypoint_sha256=?,working_dir=?,run_prefix=?,"
+                    "context=?,context_commit=?,config_paths=?,register_fingerprint=?,updated_at=? WHERE queue_id=?",
+                    (title.strip(), resolved_entrypoint, entrypoint_sha, working_dir, prefix, context.strip(),
+                     context_commit, config_json, register_json, timestamp, draft_id),
+                )
             queue_id = draft_id
             result = _transition_in_tx(conn, queue_id, "QUEUED", actor=created_by, detail=details,
                                        timestamp=timestamp)
         else:
             queue_id = _insert_draft(conn, repo_id=repo_id, title=title.strip(), note="",
-                                     created_by=created_by, timestamp=timestamp)
+                                     created_by=created_by, timestamp=timestamp, priority=priority)
             conn.execute(
                 "UPDATE gpu_queue SET entrypoint=?,entrypoint_sha256=?,working_dir=?,run_prefix=?,"
                 "context=?,context_commit=?,config_paths=?,register_fingerprint=?,updated_at=? WHERE queue_id=?",
@@ -527,8 +573,10 @@ def queue_register(conn: sqlite3.Connection, *, repo_id: str, title: str, entryp
     return {"queue_item": result}
 
 
-def queue_cancel(conn: sqlite3.Connection, *, queue_id: str, reason: str, actor: str = "codex") -> dict:
-    if actor not in {"codex", "opus", "gemini", "cli"}:
+def queue_cancel(conn: sqlite3.Connection, *, queue_id: str, reason: str, actor: str = "codex",
+                 _allow_secretary: bool = False) -> dict:
+    if actor not in {"codex", "opus", "gemini", "cli"} \
+            and not (actor == "secretary" and _allow_secretary):
         raise ValidationError("queue_cancel_actor_not_allowed", detail={"actor": actor})
     if not isinstance(reason, str) or not reason.strip():
         raise ValidationError("queue_cancel_reason_required")
@@ -638,7 +686,7 @@ def queue_progress(conn: sqlite3.Connection) -> dict:
 
 def queue_choose(conn: sqlite3.Connection, *, queue_id: str, choice: str,
                  actor: str = "secretary", pid_alive=None, now_ts: str | None = None) -> dict:
-    if actor not in {"secretary", "cli"}:
+    if actor not in {"secretary", "cli", "codex", "opus", "gemini"}:
         raise ValidationError("queue_choose_actor_not_allowed", detail={"actor": actor})
     if choice not in {"manual", "auto", "now", "cancel"}:
         raise ValidationError("invalid_queue_choice", detail={"choice": choice})
@@ -658,7 +706,7 @@ def queue_choose(conn: sqlite3.Connection, *, queue_id: str, choice: str,
         return {"queue_item": _transition(conn, queue_id, target, actor=actor,
                                            detail={"choice": choice}, timestamp=timestamp,
                                            updates={"mode": choice})}
-    if row["status"] not in {"ASKED", "WAIT_MANUAL"}:
+    if row["status"] not in {"ASKED", "WAIT_MANUAL", "WAIT_AUTO"}:
         raise ValidationError("queue_choice_state_invalid", detail={"queue_id": queue_id, "status": row["status"]})
     busy_snapshot: set[str] = set()
     busy = gpu_busy(conn, now_ts=timestamp, pid_alive=pid_alive, run_key_snapshot=busy_snapshot)
@@ -669,6 +717,30 @@ def queue_choose(conn: sqlite3.Connection, *, queue_id: str, choice: str,
         busy_snapshot=busy_snapshot,
         updates={"mode": "manual", "launch_error": None},
     )}
+
+
+def queue_ask(conn: sqlite3.Connection, *, queue_id: str, actor: str = "labops",
+              pid_alive=None, now_ts: str | None = None) -> dict:
+    """Move one registered item from QUEUED to ASKED without ticking others.
+
+    Mobile control uses this narrow transition before an explicit ``now``
+    choice.  It preserves the queue event/state contract while avoiding a
+    global queue tick that could select another WAIT_AUTO item.
+    """
+    if actor not in _ACTORS:
+        raise ValidationError("queue_ask_actor_not_allowed", detail={"actor": actor})
+    row = conn.execute("SELECT * FROM gpu_queue WHERE queue_id=?", (queue_id,)).fetchone()
+    if row is None:
+        raise ValidationError("queue_not_found", detail={"queue_id": queue_id})
+    if row["status"] != "QUEUED":
+        raise ValidationError("queue_ask_state_invalid", detail={"queue_id": queue_id, "status": row["status"]})
+    timestamp = now_ts or now()
+    busy = gpu_busy(conn, now_ts=timestamp, pid_alive=pid_alive)
+    kind = "queue_ask_busy" if busy["busy"] else "queue_ask_idle"
+    detail = {"notification_kind": kind, "title": row["title"], "repo_id": row["repo_id"],
+              "queue_id": queue_id, "gpu_runs": busy["runs"]}
+    return {"queue_item": _transition(conn, queue_id, "ASKED", actor=actor, detail=detail,
+                                       timestamp=timestamp, updates={"asked_at": timestamp})}
 
 
 def _queue_launch_mode(conn: sqlite3.Connection) -> str:
@@ -749,10 +821,13 @@ def _invoke_launcher(queue: sqlite3.Row, run_dir: str, launcher: Path | None) ->
     return {"ok": True}
 
 
-def _match_runs(conn: sqlite3.Connection, timestamp: str) -> int:
+def _match_runs(conn: sqlite3.Connection, timestamp: str, queue_id: str | None = None) -> int:
+    queue_filter = " AND queue_id=?" if queue_id is not None else ""
+    queue_params = (queue_id,) if queue_id is not None else ()
     queues = conn.execute(
         "SELECT * FROM gpu_queue WHERE status NOT IN ('LAUNCHED','LAUNCH_FAILED','CANCELLED','DRAFT') "
-        "AND entrypoint IS NOT NULL AND launched_run_key IS NULL ORDER BY created_at,queue_id"
+        "AND entrypoint IS NOT NULL AND launched_run_key IS NULL" + queue_filter +
+        " ORDER BY created_at,queue_id", queue_params
     ).fetchall()
     runs = conn.execute(
         "SELECT run_key,repo_id,run_dir,script_path,status,exit_code,started_at,fingerprint_json FROM bg_runs "
@@ -838,9 +913,16 @@ def _handoff_launch(conn: sqlite3.Connection, queue: sqlite3.Row, timestamp: str
 
 
 def queue_tick(conn: sqlite3.Connection, now_ts: str | None = None, *, pid_alive=None,
-               launcher=None) -> dict:
+               launcher=None, queue_id: str | None = None) -> dict:
+    """Advance the queue; ``queue_id`` narrows all queue mutations to one item.
+
+    The default remains the existing global scheduler behavior.  A caller
+    controlling one already-authorized item must pass ``queue_id`` so asking,
+    idle notifications, auto selection, launch matching and launch callbacks
+    cannot advance another owner's queue.
+    """
     timestamp = now_ts or now()
-    matched = _match_runs(conn, timestamp)
+    matched = _match_runs(conn, timestamp, queue_id=queue_id)
     busy_snapshot: set[str] = set()
     busy = gpu_busy(conn, now_ts=timestamp, pid_alive=pid_alive, run_key_snapshot=busy_snapshot)
     prior_busy_row = conn.execute("SELECT value FROM meta WHERE key='gpuq_last_busy'").fetchone()
@@ -850,9 +932,11 @@ def queue_tick(conn: sqlite3.Connection, now_ts: str | None = None, *, pid_alive
 
     counts = {"matched": matched, "asked": 0, "manual_idle_notified": 0,
               "launching": 0, "launch_failed": 0, "handed_off": 0, "launch_contended": 0}
+    queue_filter = " AND queue_id=?" if queue_id is not None else ""
+    queue_params = (queue_id,) if queue_id is not None else ()
     rows = conn.execute(
         "SELECT * FROM gpu_queue WHERE status NOT IN ('LAUNCHED','LAUNCH_FAILED','CANCELLED') "
-        "ORDER BY created_at,queue_id"
+        + queue_filter + " ORDER BY created_at,queue_id", queue_params
     ).fetchall()
     for queue in rows:
         if queue["status"] != "QUEUED":
@@ -864,9 +948,11 @@ def queue_tick(conn: sqlite3.Connection, now_ts: str | None = None, *, pid_alive
                      timestamp=timestamp, updates={"asked_at": timestamp})
         counts["asked"] += 1
     if became_idle:
+        manual_filter = " AND queue_id=?" if queue_id is not None else ""
+        manual_params = (queue_id,) if queue_id is not None else ()
         waiting_manual = conn.execute(
             "SELECT * FROM gpu_queue WHERE status='WAIT_MANUAL' AND notified_idle_at IS NULL "
-            "ORDER BY created_at,queue_id"
+            + manual_filter + " ORDER BY created_at,queue_id", manual_params
         ).fetchall()
         previous = _previous_run(conn)
         for queue in waiting_manual:
@@ -887,12 +973,18 @@ def queue_tick(conn: sqlite3.Connection, now_ts: str | None = None, *, pid_alive
                              (timestamp, timestamp, fingerprint_json, queue["queue_id"]))
             counts["manual_idle_notified"] += 1
 
+    launch_filter = " AND queue_id=?" if queue_id is not None else ""
+    launch_params = (queue_id,) if queue_id is not None else ()
     launch_row = conn.execute(
-        "SELECT * FROM gpu_queue WHERE status='LAUNCHING' ORDER BY created_at,queue_id LIMIT 1"
+        "SELECT * FROM gpu_queue WHERE status='LAUNCHING'" + launch_filter +
+        " ORDER BY created_at,queue_id LIMIT 1", launch_params
     ).fetchone()
     if launch_row is None and not busy["busy"]:
+        auto_filter = " AND queue_id=?" if queue_id is not None else ""
+        auto_params = (queue_id,) if queue_id is not None else ()
         auto_row = conn.execute(
-            "SELECT * FROM gpu_queue WHERE status='WAIT_AUTO' ORDER BY created_at,queue_id LIMIT 1"
+            "SELECT * FROM gpu_queue WHERE status='WAIT_AUTO'" + auto_filter +
+            " ORDER BY created_at,queue_id LIMIT 1", auto_params
         ).fetchone()
         if auto_row is not None:
             launch_fingerprint = _fingerprint(auto_row["working_dir"], _queue_config_paths(auto_row))

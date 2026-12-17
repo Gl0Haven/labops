@@ -1,0 +1,7 @@
+{
+  "modelVersion": "26.0.0",
+  "dependencies": {},
+  "properties": {
+    "hvigor.dependency.useNpm": true
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "layered-image": {
+    "background": "$media:labops_background",
+    "foreground": "$media:labops_foreground"
+  }
+}

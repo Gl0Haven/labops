@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from labops.canon import canonical_json
-from labops.db import migrate
+from labops.db import SCHEMA_VERSION, migrate
 
 _FIXTURES = Path(__file__).with_name("fixtures")
 
@@ -56,7 +56,7 @@ class MigrateV2Tests(unittest.TestCase):
         conn.execute("INSERT INTO notifications(event_key,kind,text,status,created_at) VALUES('ev:1','test','first line\nsecond line','PENDING','2026-10-20T00:00:00Z')")
         try:
             migrate(conn)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             self.assertIn("ntfy_status", {row[1] for row in conn.execute("PRAGMA table_info(notifications)")})
             row = conn.execute("SELECT text,status,attempts,ntfy_status FROM notifications WHERE event_key='ev:1'").fetchone()
             self.assertEqual(tuple(row), ("first line\nsecond line", "PENDING", 0, None))
@@ -74,7 +74,7 @@ class MigrateV2Tests(unittest.TestCase):
         conn.execute("INSERT INTO repos(repo_id,confidential) VALUES('toy',1)")
         try:
             migrate(conn)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             self.assertEqual(conn.execute("SELECT alert_detail FROM repos WHERE repo_id='toy'").fetchone()[0], 1)
             meta = [tuple(row) for row in conn.execute("SELECT key,value FROM meta ORDER BY key")]
             migrate(conn)
@@ -100,14 +100,14 @@ class MigrateV2Tests(unittest.TestCase):
         conn.execute("INSERT INTO legacy_records VALUES('toy','decision','D-20261020-1','x.md',1,'title',NULL,'hash','t')")
         try:
             migrate(conn)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM legacy_records").fetchone()[0], 0)
             self.assertIn("ref", {row[1] for row in conn.execute("PRAGMA table_info(legacy_records)")})
             self.assertEqual(conn.execute("SELECT alert_detail FROM repos WHERE repo_id='toy'").fetchone()[0], 1)
             for name in ("search_docs", "search_tri", "search_bi"):
                 self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone())
             migrate(conn)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
         finally:
             conn.close()
 
@@ -118,7 +118,7 @@ class MigrateV2Tests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "1")
                 event_before = conn.execute("SELECT detail_json FROM events WHERE entity_id='T20261019-migrate'").fetchone()[0]
                 migrate(conn)
-                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
                 self.assertEqual(conn.execute("SELECT policy_json FROM tasks WHERE task_id='T20261019-migrate'").fetchone()[0], expected)
                 self.assertEqual(conn.execute("SELECT detail_json FROM events WHERE entity_id='T20261019-migrate'").fetchone()[0], event_before)
                 self.assertIn("policy_json", {row[1] for row in conn.execute("PRAGMA table_info(tasks)")})
@@ -148,7 +148,7 @@ class MigrateV2Tests(unittest.TestCase):
                 before = _row_counts(conn)
                 max_seq = conn.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
                 migrate(conn)
-                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
                 after = _row_counts(conn)
                 self.assertTrue(all(after[name] == count for name, count in before.items() if name != "meta"))
                 self.assertEqual(after["notifications"], 0)
@@ -166,7 +166,7 @@ class MigrateV2Tests(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         try:
             migrate(conn)
-            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM desktop_requests").fetchone()[0], 0)
             self.assertIn("policy_json", {row[1] for row in conn.execute("PRAGMA table_info(tasks)")})
             self.assertIn("brief", {row[1] for row in conn.execute("PRAGMA table_info(tasks)")})
@@ -185,7 +185,7 @@ class MigrateV2Tests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "3")
                 before = _row_counts(conn)
                 migrate(conn)
-                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "16")
+                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], str(SCHEMA_VERSION))
                 after = _row_counts(conn)
                 self.assertEqual(after["tasks"], before["tasks"])
                 self.assertEqual(after["rounds"], before["rounds"])

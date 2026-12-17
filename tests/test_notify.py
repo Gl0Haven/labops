@@ -17,6 +17,25 @@ from tests.helpers import commit_file, make_repo
 
 
 class NotifyTests(unittest.TestCase):
+    def test_inbox_only_collects_without_sending_or_rewriting(self):
+        from labops import cli, notify
+
+        notify.notify_user(self.conn, actor="opus", text="fixture", request_id="inbox-fixture")
+        args = cli.build_parser().parse_args(["notify", "run", "--inbox-only"])
+        with patch.object(notify, "scan_runs", return_value={}), patch.object(notify, "queue_tick", return_value={}), \
+             patch.object(notify, "make_sender", side_effect=AssertionError("external sender")), \
+             patch.object(notify, "send_pending", side_effect=AssertionError("external dispatch")):
+            result = notify.run(self.conn, inbox_only=args.inbox_only)
+            replay = notify.run(self.conn, inbox_only=args.inbox_only)
+        self.assertEqual(result["attempted"], 0)
+        self.assertGreaterEqual(result["inbox_stored"], 1)
+        self.assertEqual(replay["inbox_stored"], 0)
+        record = next(r for r in list_notifications(self.conn, "INBOX") if r["kind"] == "agent_report")
+        self.assertEqual(record["attempts"], 0)
+        self.assertIsNone(record["sent_at"])
+        self.assertIsNone(record["rewritten_text"])
+        self.assertEqual(send_pending(self.conn, self.fail, ntfy_topic="")["attempted"], 0)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="labops-notify-")
         self.root = Path(self.temp.name)
