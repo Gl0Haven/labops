@@ -200,4 +200,4 @@ Tests use temporary repositories and fake transports; none of them touch real de
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Original work is licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE). Third-party materials retain their own licenses and notices.

@@ -7,7 +7,7 @@ name = "labops"
 version = "0.1.0"
 description = "Local control plane for AI coding agents: tasks, reviews, gates, GPU queue, alerts and desktop-session messaging (Windows)."
 readme = "README.md"
-license = {text = "MIT"}
+license = {file = "LICENSE"}
 requires-python = ">=3.11"
 dependencies = []
 classifiers = ["Operating System :: Microsoft :: Windows", "Programming Language :: Python :: 3"]
